@@ -53,6 +53,11 @@ ol { padding-left:20px; font-size:14px; line-height:1.5; }
     </div>
   </div>
 
+  <div class="card" id="dialog-warn" style="display:none;border-color:#d4a017;background:#fff8e6">
+    <h2>⚠ Labels are stopping at a print window</h2>
+    <div class="sub" style="color:var(--text)">This window wasn't opened from the <b>EB Print Station</b> shortcut, so the browser asks before each label. Close this window and open the station from the shortcut. No shortcut yet? Open <b>Set up</b> below.</div>
+  </div>
+
   <div class="card">
     <h2>Printed here</h2>
     <ul id="log"><li><span class="t">Nothing yet.</span></li></ul>
@@ -63,12 +68,11 @@ ol { padding-left:20px; font-size:14px; line-height:1.5; }
       <summary>Set up (once per laptop)</summary>
       <ol>
         <li style="display:list-item;border:none">In Windows <b>Settings → Bluetooth &amp; devices → Printers &amp; scanners</b>, open the label printer, choose <b>Set as default</b>, then in <b>Printing preferences</b> set the paper size to the label roll that's loaded (4 × 6 in). Turn off “Let Windows manage my default printer”.</li>
-        <li style="display:list-item;border:none">Right-click the desktop → <b>New → Shortcut</b>, paste this as the location, and name it <b>EB Print Station</b>:
-          <code id="shortcut"></code>
-          (If the laptop uses Microsoft Edge instead of Chrome, use <code>"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"</code> at the start instead.)</li>
-        <li style="display:list-item;border:none">Open the shortcut and click <b>Print a test label</b>. It should print straight away with <b>no print window</b>. If a print window appears, close every Chrome window and open the shortcut again.</li>
-        <li style="display:list-item;border:none">Optional: put the shortcut in the Startup folder (press Win+R, type <b>shell:startup</b>) so the station opens when the laptop starts.</li>
+        <li style="display:list-item;border:none">Click <button onclick="downloadSetup()" style="padding:5px 12px;font-size:13px">Download the shortcut maker</button>, then open the downloaded file <b>EB-Print-Station-setup.cmd</b>. If Windows says “Windows protected your PC”, click <b>More info → Run anyway</b>. It puts an <b>EB Print Station</b> shortcut on the desktop and in Startup (so the station opens when the laptop starts), then opens the station.</li>
+        <li style="display:list-item;border:none">Close this window, and from now on open the station <b>only from the EB Print Station shortcut</b>. Opened any other way (from EB Master or a normal browser tab), it shows a print window for every label.</li>
+        <li style="display:list-item;border:none">In the station window the shortcut opened, click <b>Print a test label</b>. It should print straight away with <b>no print window</b>.</li>
       </ol>
+      <div class="sub">Doing it by hand instead: make a shortcut whose target is Chrome (or Edge) with these settings. The Windows “New shortcut” box is too short for them, so use the shortcut maker if you can.<code id="shortcut"></code></div>
       <div class="sub">The laptop has to be on, awake and online for phone labels to print. This page keeps the screen awake while it's open. A label that waits more than 30 minutes is dropped rather than printed late.</div>
     </details>
   </div>
@@ -76,7 +80,7 @@ ol { padding-left:20px; font-size:14px; line-height:1.5; }
 <div id="frames"></div>
 <script>
 const SERVER_URL = 'https://eb-shopify-server.onrender.com';
-const POLL_MS = 3000, PRINT_TIMEOUT_MS = 25000;
+const POLL_MS = 3000, PRINT_TIMEOUT_MS = 25000, DIALOG_MS = 3000;
 const KEY_STORE = 'eb-app-key', NAME_STORE = 'eb-print-station-name';
 let paused = false, busy = false, lastOk = 0, failures = 0, log = [];
 
@@ -86,7 +90,55 @@ const $ = id => document.getElementById(id);
 
 $('name').value = store.get(NAME_STORE) || 'Laptop';
 function saveName(){ store.set(NAME_STORE, $('name').value.trim() || 'Laptop'); }
-$('shortcut').textContent = '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --kiosk-printing --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --user-data-dir="%LOCALAPPDATA%\\EBPrintStation" --app=' + location.href.split(/[?#]/)[0];
+// The station's browser settings: print with no dialog, keep checking while in the background,
+// and use its own browser profile so it starts fresh with these settings even while Chrome is open.
+const STATION_URL = location.href.split(/[?#]/)[0];
+const STATION_FLAGS = '--kiosk-printing --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows';
+$('shortcut').textContent = '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" ' + STATION_FLAGS + ' --user-data-dir="%LOCALAPPDATA%\\EBPrintStation" --app=' + STATION_URL;
+
+// "Download the shortcut maker": a .cmd file that runs a short PowerShell script (passed
+// base64-encoded, so no quoting can break it). It finds Chrome, or Edge if there's no Chrome,
+// makes the EB Print Station shortcut on the desktop and in Startup, and opens the station.
+function setupScript(){
+  const q = s => "'" + String(s).replace(/'/g, "''") + "'";
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    '$url = ' + q(STATION_URL),
+    '$flags = ' + q(STATION_FLAGS),
+    "$profileDir = Join-Path $env:LOCALAPPDATA 'EBPrintStation'",
+    '$cands = @(',
+    "  (Join-Path $env:ProgramFiles 'Google\\Chrome\\Application\\chrome.exe'),",
+    "  (Join-Path ${env:ProgramFiles(x86)} 'Google\\Chrome\\Application\\chrome.exe'),",
+    "  (Join-Path $env:LOCALAPPDATA 'Google\\Chrome\\Application\\chrome.exe'),",
+    "  (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\\Edge\\Application\\msedge.exe'),",
+    "  (Join-Path $env:ProgramFiles 'Microsoft\\Edge\\Application\\msedge.exe')",
+    ')',
+    '$exe = $cands | Where-Object { Test-Path $_ } | Select-Object -First 1',
+    "if (-not $exe) { Write-Host 'Could not find Chrome or Edge on this laptop.'; exit 1 }",
+    "$arguments = $flags + ' --user-data-dir=\"' + $profileDir + '\" --app=' + $url",
+    '$shell = New-Object -ComObject WScript.Shell',
+    "foreach ($dir in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Startup'))) {",
+    "  $lnk = $shell.CreateShortcut((Join-Path $dir 'EB Print Station.lnk'))",
+    '  $lnk.TargetPath = $exe; $lnk.Arguments = $arguments; $lnk.WorkingDirectory = (Split-Path $exe)',
+    "  $lnk.IconLocation = $exe + ',0'; $lnk.Description = 'Eternal Blooms print station'; $lnk.Save()",
+    '}',
+    'Start-Process -FilePath $exe -ArgumentList $arguments',
+    "Write-Host 'Done. EB Print Station is on the desktop and opens when the laptop starts.'"
+  ].join('\r\n');
+}
+function encodePS(script){
+  let bin = '';
+  for (let i = 0; i < script.length; i++) { const c = script.charCodeAt(i); bin += String.fromCharCode(c & 255, c >> 8); }
+  return btoa(bin);
+}
+function downloadSetup(){
+  const cmd = '@echo off\r\necho Setting up the EB Print Station shortcut...\r\npowershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + encodePS(setupScript()) + '\r\necho.\r\npause\r\n';
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([cmd], { type: 'application/octet-stream' }));
+  a.download = 'EB-Print-Station-setup.cmd';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
 
 // Same passcode handling as Studio: only needed if the server's APP_KEY is switched on.
 async function api(path, opts){
@@ -116,12 +168,18 @@ function addLog(title, ok, note){
 // it tells us, so we know it went.
 function printHTML(html){
   return new Promise(resolve => {
-    const marked = html.replace(/window\.print\(\);?/g, 'window.print();try{parent.postMessage("eb-printed","*")}catch(e){}');
+    // Time window.print(): in silent (kiosk) printing it returns at once; when it takes seconds,
+    // a print window was shown and someone had to click Print.
+    const marked = html.replace(/window\.print\(\);?/g, 'var ebT=Date.now();window.print();try{parent.postMessage({eb:"printed",ms:Date.now()-ebT},"*")}catch(e){}');
     const frame = document.createElement('iframe');
     frame.style.cssText = 'width:4in;height:6in;border:0';
     let finished = false;
     const finish = ok => { if (finished) return; finished = true; window.removeEventListener('message', onMsg); clearTimeout(timer); setTimeout(() => frame.remove(), 60000); resolve(ok); };
-    const onMsg = e => { if (e.source === frame.contentWindow && e.data === 'eb-printed') finish(true); };
+    const onMsg = e => {
+      if (e.source !== frame.contentWindow || !e.data || e.data.eb !== 'printed') return;
+      $('dialog-warn').style.display = e.data.ms > DIALOG_MS ? 'block' : 'none';
+      finish(true);
+    };
     window.addEventListener('message', onMsg);
     const timer = setTimeout(() => finish(false), PRINT_TIMEOUT_MS);
     frame.src = 'data:text/html;charset=utf-8,' + encodeURIComponent(marked);
