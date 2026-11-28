@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EB Print Station</title>
+<!--
+  Leave this page open on the laptop the label printer is plugged into. It asks the server for
+  labels sent from a phone or tablet (Studio → "Print labels on") and prints each one.
+  Open it from the "EB Print Station" shortcut (see Set up below) so Chrome prints without
+  showing the print dialog and keeps checking while the window is in the background.
+-->
+<style>
+:root { --rose:#bb8588; --sage:#46867f; --text:#2b2622; --muted:#817365; --border:#e9e6e2; --bg:#faf7f4; --card:#fff; --bad:#c0392b; }
+* { box-sizing:border-box; }
+body { margin:0; font-family:Arial, Helvetica, sans-serif; background:var(--bg); color:var(--text); }
+header { background:var(--rose); color:#fff; padding:14px 20px; }
+header .brand { font-weight:900; letter-spacing:.08em; text-transform:uppercase; font-size:13px; }
+header h1 { margin:2px 0 0; font-size:22px; }
+main { max-width:640px; margin:0 auto; padding:18px 16px 40px; }
+.card { background:var(--card); border:1.5px solid var(--border); border-radius:14px; padding:16px 18px; margin-bottom:14px; }
+.state { display:flex; align-items:center; gap:12px; font-size:18px; font-weight:800; }
+.dot { width:14px; height:14px; border-radius:50%; background:var(--muted); flex-shrink:0; }
+.dot.on { background:var(--sage); box-shadow:0 0 0 4px rgba(70,134,127,.18); }
+.dot.bad { background:var(--bad); }
+.sub { color:var(--muted); font-size:13px; margin-top:6px; line-height:1.4; }
+button { font:inherit; font-size:14px; font-weight:700; padding:9px 14px; border-radius:99px; border:1.5px solid var(--border); background:#fff; color:var(--text); cursor:pointer; }
+button.primary { background:var(--sage); border-color:var(--sage); color:#fff; }
+.row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:12px; }
+input { font:inherit; font-size:14px; padding:7px 10px; border-radius:8px; border:1.5px solid var(--border); }
+ul { list-style:none; margin:0; padding:0; }
+li { padding:8px 0; border-bottom:1px solid var(--border); font-size:14px; display:flex; justify-content:space-between; gap:10px; }
+li:last-child { border-bottom:none; }
+li .t { color:var(--muted); font-size:12px; white-space:nowrap; }
+.ok { color:var(--sage); } .err { color:var(--bad); }
+h2 { font-size:15px; margin:0 0 8px; }
+details summary { cursor:pointer; font-weight:800; }
+code { display:block; background:var(--bg); border:1px solid var(--border); border-radius:8px; padding:8px 10px; font-size:12px; word-break:break-all; margin:6px 0; }
+ol { padding-left:20px; font-size:14px; line-height:1.5; }
+#frames { position:fixed; left:-10000px; top:0; }
+</style>
+</head>
+<body>
+<header><div class="brand">Eternal Blooms</div><h1>Print station</h1></header>
+<main>
+  <div class="card">
+    <div class="state"><span class="dot" id="dot"></span><span id="state">Starting…</span></div>
+    <div class="sub" id="state-sub">Leave this window open. Labels sent from a phone print here automatically.</div>
+    <div class="row">
+      <button class="primary" id="pause-btn" onclick="togglePause()">Pause</button>
+      <button onclick="testPrint()">Print a test label</button>
+      <label style="font-size:13px;color:var(--muted)">This laptop's name <input id="name" size="14" onchange="saveName()"></label>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Printed here</h2>
+    <ul id="log"><li><span class="t">Nothing yet.</span></li></ul>
+  </div>
+
+  <div class="card">
+    <details id="setup">
+      <summary>Set up (once per laptop)</summary>
+      <ol>
+        <li style="display:list-item;border:none">In Windows <b>Settings → Bluetooth &amp; devices → Printers &amp; scanners</b>, open the label printer, choose <b>Set as default</b>, then in <b>Printing preferences</b> set the paper size to the label roll that's loaded (4 × 6 in). Turn off “Let Windows manage my default printer”.</li>
+        <li style="display:list-item;border:none">Right-click the desktop → <b>New → Shortcut</b>, paste this as the location, and name it <b>EB Print Station</b>:
+          <code id="shortcut"></code>
+          (If the laptop uses Microsoft Edge instead of Chrome, use <code>"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"</code> at the start instead.)</li>
+        <li style="display:list-item;border:none">Open the shortcut and click <b>Print a test label</b>. It should print straight away with <b>no print window</b>. If a print window appears, close every Chrome window and open the shortcut again.</li>
+        <li style="display:list-item;border:none">Optional: put the shortcut in the Startup folder (press Win+R, type <b>shell:startup</b>) so the station opens when the laptop starts.</li>
+      </ol>
+      <div class="sub">The laptop has to be on, awake and online for phone labels to print. This page keeps the screen awake while it's open. A label that waits more than 30 minutes is dropped rather than printed late.</div>
+    </details>
+  </div>
+</main>
+<div id="frames"></div>
+<script>
+const SERVER_URL = 'https://eb-shopify-server.onrender.com';
+const POLL_MS = 3000, PRINT_TIMEOUT_MS = 25000;
+const KEY_STORE = 'eb-app-key', NAME_STORE = 'eb-print-station-name';
+let paused = false, busy = false, lastOk = 0, failures = 0, log = [];
+
+const store = { get(k){ try { return localStorage.getItem(k) || ''; } catch(e){ return ''; } }, set(k, v){ try { localStorage.setItem(k, v); } catch(e){} } };
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+const $ = id => document.getElementById(id);
+
+$('name').value = store.get(NAME_STORE) || 'Laptop';
+function saveName(){ store.set(NAME_STORE, $('name').value.trim() || 'Laptop'); }
+$('shortcut').textContent = '"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --kiosk-printing --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --user-data-dir="%LOCALAPPDATA%\\EBPrintStation" --app=' + location.href.split(/[?#]/)[0];
+
+// Same passcode handling as Studio: only needed if the server's APP_KEY is switched on.
+async function api(path, opts){
+  const send = () => fetch(SERVER_URL + path, { ...(opts || {}), headers: { 'Content-Type': 'application/json', 'x-app-key': store.get(KEY_STORE) } });
+  let r = await send();
+  if (r.status === 401) {
+    const k = (prompt('Enter the EB Master passcode for this print station:') || '').trim();
+    if (k) { store.set(KEY_STORE, k); r = await send(); }
+  }
+  return r;
+}
+
+function setState(kind, text, sub){
+  $('dot').className = 'dot' + (kind === 'on' ? ' on' : kind === 'bad' ? ' bad' : '');
+  $('state').textContent = text;
+  if (sub !== undefined) $('state-sub').textContent = sub;
+}
+function addLog(title, ok, note){
+  log.unshift({ title, ok, note, at: new Date() });
+  log = log.slice(0, 25);
+  $('log').innerHTML = log.map(e => '<li><span class="' + (e.ok ? 'ok' : 'err') + '">' + (e.ok ? '✓ ' : '⚠ ') + esc(e.title) + (e.note ? ' — ' + esc(e.note) : '') + '</span><span class="t">' + e.at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) + '</span></li>').join('');
+}
+
+// Print one label page. It loads as a data: page, so it runs in its own blank origin and can't
+// touch this page or its stored passcode (a sandbox attribute would do the same but stops the
+// label's scripts in some browsers). It calls its own window.print(); right after that returns
+// it tells us, so we know it went.
+function printHTML(html){
+  return new Promise(resolve => {
+    const marked = html.replace(/window\.print\(\);?/g, 'window.print();try{parent.postMessage("eb-printed","*")}catch(e){}');
+    const frame = document.createElement('iframe');
+    frame.style.cssText = 'width:4in;height:6in;border:0';
+    let finished = false;
+    const finish = ok => { if (finished) return; finished = true; window.removeEventListener('message', onMsg); clearTimeout(timer); setTimeout(() => frame.remove(), 60000); resolve(ok); };
+    const onMsg = e => { if (e.source === frame.contentWindow && e.data === 'eb-printed') finish(true); };
+    window.addEventListener('message', onMsg);
+    const timer = setTimeout(() => finish(false), PRINT_TIMEOUT_MS);
+    frame.src = 'data:text/html;charset=utf-8,' + encodeURIComponent(marked);
+    $('frames').appendChild(frame);
+  });
+}
+
+async function poll(){
+  if (paused || busy) return;
+  busy = true;
+  try {
+    const r = await api('/print/next', { method: 'POST', body: JSON.stringify({ name: $('name').value.trim() || 'Laptop' }) });
+    if (!r.ok) throw new Error('server said ' + r.status);
+    const { job } = await r.json();
+    failures = 0; lastOk = Date.now();
+    if (!job) { setState('on', 'Print station is on', 'Leave this window open. Labels sent from a phone print here automatically.'); return; }
+    setState('on', 'Printing ' + job.title + '…');
+    const ok = await printHTML(job.html);
+    await api('/print/jobs/' + job.id + '/done', { method: 'POST', body: JSON.stringify(ok ? { ok: true } : { ok: false, error: 'The label page never reached the printer on the laptop.' }) }).catch(() => {});
+    addLog(job.title, ok, ok ? '' : 'did not print');
+    setState('on', 'Print station is on');
+  } catch(e) {
+    failures++;
+    if (failures >= 3) setState('bad', 'Can’t reach the EB server', 'Check this laptop’s internet connection. It keeps trying. (' + e.message + ')');
+  } finally {
+    busy = false;
+  }
+}
+
+function togglePause(){
+  paused = !paused;
+  $('pause-btn').textContent = paused ? 'Resume' : 'Pause';
+  if (paused) setState('', 'Paused', 'Labels sent from a phone wait (up to 30 minutes) until you press Resume.');
+  else { setState('on', 'Print station is on', 'Leave this window open. Labels sent from a phone print here automatically.'); poll(); }
+}
+
+async function testPrint(){
+  const html = '<!DOCTYPE html><html><head><meta charset="utf-8"><title></title><style>@page{size:4in 6in;margin:0}*{box-sizing:border-box;margin:0;padding:0}body{width:4in;height:6in;font-family:Arial,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.2in;text-align:center}.b{font-size:14pt;font-weight:900;letter-spacing:.08em;color:#bb8588;text-transform:uppercase}.h{font-size:40pt;font-weight:900}.s{font-size:12pt;color:#555}</style></head><body><div class="b">Eternal Blooms</div><div class="h">Test label</div><div class="s">Print station · ' + esc(new Date().toLocaleString()) + '</div><script>window.onload=function(){setTimeout(function(){window.print();},200);};<\/script></body></html>';
+  const ok = await printHTML(html);
+  addLog('Test label', ok, ok ? '' : 'did not print');
+}
+
+// Keep the screen (and so the laptop) awake while the station is open, where the browser allows it.
+let wake = null;
+async function keepAwake(){ try { if ('wakeLock' in navigator && document.visibilityState === 'visible') wake = await navigator.wakeLock.request('screen'); } catch(e){} }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') keepAwake(); });
+keepAwake();
+
+setInterval(poll, POLL_MS);
+poll();
+</script>
+</body>
+</html>

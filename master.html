@@ -615,6 +615,16 @@ button,a,label,select,input[type=checkbox],[onclick]{touch-action:manipulation}
       <button class="ql-btn" onclick="goTo('screen-print-tag')">🏷 Print tag</button>
       <button class="ql-btn" onclick="goTo('screen-video')">📹 Add video to a listed piece</button>
     </div>
+    <div style="margin-top:14px;font-size:13px;color:var(--text-mid);display:flex;flex-wrap:wrap;align-items:center;gap:8px">
+      <label for="print-via" style="font-weight:700">🖨 Print labels on</label>
+      <select id="print-via" onchange="ebSetPrintVia(this.value)" style="padding:6px 10px;border-radius:8px;border:1.5px solid var(--border);font-size:13px;background:var(--card);color:var(--text)">
+        <option value="auto">Auto (phone/tablet → laptop printer)</option>
+        <option value="laptop">Laptop printer</option>
+        <option value="device">This device</option>
+      </select>
+      <a class="ql-btn" href="print-station.html" target="_blank" style="padding:6px 12px">Print station (open on the laptop)</a>
+      <div id="print-via-status" style="flex-basis:100%;font-size:12px;color:var(--text-muted)"></div>
+    </div>
   </div>
   <div style="padding:0 16px 28px;max-width:520px;margin:0 auto">
     <div style="border-top:1px solid var(--border);padding-top:16px">
@@ -6340,6 +6350,63 @@ function printQRTag(ebNumber, price) {
   bmPrintHTML(function(autoPrint){ return autoPrint ? html : html.replace(/<script>[^]*?<\/script>/, ''); });
 }
 
+// ── PRINT TO THE LAPTOP PRINTER (print relay) ──
+// The label printer is plugged into the laptop by USB and has no Wi-Fi/AirPrint, so a phone
+// can't print to it. On a phone or tablet (or when chosen below), every label/tag goes to the
+// server instead, and print-station.html — open on the laptop — prints it with no dialog.
+// "Print labels on" lives on the home screen and is remembered per device.
+const EB_PRINT_VIA_STORE = 'eb-print-via';
+let ebPrintStation = { online: false, checked: false };
+function ebPrintVia(){ try { return localStorage.getItem(EB_PRINT_VIA_STORE) || 'auto'; } catch(e){ return 'auto'; } }
+function ebIsTouchDevice(){ return !!(window.matchMedia && matchMedia('(pointer: coarse)').matches && !matchMedia('(pointer: fine)').matches); }
+function ebPrintToLaptop(){ const v = ebPrintVia(); return v === 'laptop' || (v === 'auto' && ebIsTouchDevice()); }
+function ebSetPrintVia(v){ try { localStorage.setItem(EB_PRINT_VIA_STORE, v); } catch(e){} ebRenderPrintVia(); }
+function ebRenderPrintVia(){
+  const sel = document.getElementById('print-via'), st = document.getElementById('print-via-status');
+  if (sel) sel.value = ebPrintVia();
+  if (!st) return;
+  const where = ebPrintToLaptop() ? 'Labels from this device go to the laptop printer.' : 'Labels print from this device’s own print screen.';
+  const station = !ebPrintStation.checked ? '' : ebPrintStation.online ? ' <span style="color:var(--sage)">● Laptop printer is on.</span>' : ' <span style="color:var(--rose,#bb8588)">● Laptop printer is off</span> — open the Print station on the laptop.';
+  st.innerHTML = where + station;
+}
+async function ebCheckPrintStation(){
+  try { const r = await fetch(SERVER_URL + '/print/status'); if (r.ok) { const d = await r.json(); ebPrintStation = { online: !!d.online, checked: true }; } } catch(e){}
+  ebRenderPrintVia();
+}
+function ebPrintToast(html, tone){
+  let t = document.getElementById('eb-print-toast');
+  if (!t) {
+    t = document.createElement('div'); t.id = 'eb-print-toast';
+    t.style.cssText = 'position:fixed;left:50%;bottom:20px;transform:translateX(-50%);z-index:9999;max-width:min(92vw,420px);padding:12px 16px;border-radius:12px;font-size:14px;line-height:1.35;box-shadow:0 6px 24px rgba(0,0,0,.18);background:#fff;border:1.5px solid var(--border);color:var(--text)';
+    t.onclick = () => t.remove();
+    document.body.appendChild(t);
+  }
+  t.style.borderColor = tone === 'ok' ? 'var(--sage)' : tone === 'bad' ? '#c0392b' : 'var(--border)';
+  t.innerHTML = html;
+  clearTimeout(t._hide);
+  if (tone === 'ok' || tone === 'bad') t._hide = setTimeout(() => t.remove(), tone === 'ok' ? 4000 : 12000);
+}
+async function ebRelayPrint(html, title){
+  ebPrintToast('🖨 Sending ' + escHtml(title) + ' to the laptop printer…');
+  let job;
+  try {
+    const r = await fetch(SERVER_URL + '/print/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ html, title }) });
+    job = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(job.error || ('server error ' + r.status));
+  } catch(e) { ebPrintToast('⚠ Couldn’t send to the laptop printer: ' + escHtml(e.message), 'bad'); return; }
+  ebPrintStation = { online: !!job.stationOnline, checked: true }; ebRenderPrintVia();
+  ebPrintToast(job.stationOnline ? '🖨 ' + escHtml(title) + ' sent — printing on the laptop…' : '🖨 ' + escHtml(title) + ' is waiting. <strong>The laptop print station is off</strong> — open it and it prints (within 30 min).');
+  // Follow the job until the laptop says it printed (or gives up).
+  const started = Date.now();
+  while (Date.now() - started < 31 * 60 * 1000) {
+    await new Promise(res => setTimeout(res, 2500));
+    let s; try { s = await (await fetch(SERVER_URL + '/print/jobs/' + job.id)).json(); } catch(e) { continue; }
+    if (s.status === 'done') { ebPrintToast('✓ ' + escHtml(title) + ' printed on the laptop printer.', 'ok'); return; }
+    if (s.status === 'failed' || s.status === 'expired' || s.error) { ebPrintToast('⚠ ' + escHtml(title) + ' didn’t print: ' + escHtml(s.error || (s.status === 'expired' ? 'the laptop print station wasn’t on within 30 minutes.' : 'unknown error')), 'bad'); return; }
+  }
+}
+document.addEventListener('DOMContentLoaded', () => { ebCheckPrintStation(); setInterval(ebCheckPrintStation, 60000); });
+
 // ── CRAFT SHOW TAG SCREEN ──
 // Same 3×2 tag as printQRTag, minus the QR, with a show price that can differ from the
 // listed Price ($). The printed price is saved to 'Craft show price ($)'; Shopify is untouched.
@@ -6410,14 +6477,16 @@ function cstPreview() {
 // One print job, one 3×2 page per tag. tags: [{ eb, ref, price (number), qr (QR data) }].
 // The print window has to be opened inside the click so pop-up blockers allow it.
 function cstOpenPrint(tags) {
-  const win = window.open('', '_blank');
-  if (!win) { alert('Pop-up blocked — allow pop-ups for this site to print tags.'); return false; }
+  const win = ebPrintToLaptop() ? null : window.open('', '_blank');
+  if (!win && !ebPrintToLaptop()) { alert('Pop-up blocked — allow pop-ups for this site to print tags.'); return false; }
   // QR on the right: opens the listing for a shopper; EB Master's Craft fair "Scan tag" reads the
   // EB number and this tag's price from it and opens Mark as sold.
   const tagHtml = (t, last) => '<div class="tag"' + (last ? '' : ' style="break-after:page;page-break-after:always"') + '><div class="top"><div class="left"><div class="brand">Eternal Blooms</div><div class="eb">' + escHtml(t.eb) + '</div><div class="price">$' + t.price.toFixed(2) + '</div></div><img src="' + escHtml(tagQRImg(t.qr, 300)) + '" alt="QR"></div>' + (t.ref ? '<div class="sub">' + escHtml(t.ref) + '</div>' : '') + '</div>';
   const css = ['<style>','@page { size: 3in 2in; margin: 0mm; }','@media print { @page { margin: 0mm !important; } html, body { margin: 0 !important; padding: 0 !important; } }','html, body { margin: 0 !important; padding: 0 !important; }','body { width: 3in; }','* { box-sizing: border-box; }','.tag { width: 3in; height: 2in; display: flex; flex-direction: column; justify-content: center; font-family: Arial, sans-serif; background: #fff; padding: 0.09in 0.12in; overflow: hidden; }','.top { display: flex; align-items: center; justify-content: space-between; }','.left { flex: 1; min-width: 0; padding-right: 0.08in; }','.brand { font-size: 10pt; font-weight: 400; letter-spacing: .1em; text-transform: uppercase; color: #bb8588; margin-bottom: 4px; white-space: nowrap; }','.eb { font-size: 10pt; font-weight: 800; letter-spacing: .03em; color: #2b2622; line-height: 1.15; margin-bottom: 4px; white-space: nowrap; }','.price { font-size: 20pt; font-weight: 800; color: #bb8588; }','img { width: 0.95in; height: 0.95in; flex-shrink: 0; display: block; }','.sub { font-size: 13pt; color: #bb8588; letter-spacing: .02em; line-height: 1.15; margin-top: 4px; max-height: 2.3em; overflow: hidden; }','</style>'].join('\n');
   // window.onload waits for every QR image, so no tag prints without its QR.
-  win.document.write('<!DOCTYPE html><html><head><meta charset="utf-8"><title></title>' + css + '</head><body>' + tags.map((t, i) => tagHtml(t, i === tags.length - 1)).join('') + '<script>window.onload=function(){setTimeout(function(){window.print();},300);};<\/script></body></html>');
+  const html = '<!DOCTYPE html><html><head><meta charset="utf-8"><title></title>' + css + '</head><body>' + tags.map((t, i) => tagHtml(t, i === tags.length - 1)).join('') + '<script>window.onload=function(){setTimeout(function(){window.print();},300);};<\/script></body></html>';
+  if (!win) { ebRelayPrint(html, tags.length === 1 ? 'Tag ' + tags[0].eb : tags.length + ' tags'); return true; }
+  win.document.write(html);
   win.document.close();
   return true;
 }
@@ -6648,6 +6717,7 @@ function bmBuildLabelHTML(type, num, autoPrint) {
 // Safari — window.open returns null; rather than silently fail we fall back to a
 // hidden in-page iframe so the label still prints.
 function bmPrintHTML(buildFn) {
+  if (ebPrintToLaptop()) { ebRelayPrint(buildFn(true), 'Label'); return; }
   let win = null;
   try { win = window.open('', '_blank'); } catch(e) { win = null; }
   if (win && win.document) {
@@ -6738,6 +6808,7 @@ function rlBuildLabelHTML(lines) {
 function rlPrint() {
   const lines = rlGetLines();
   if (!lines.length) { alert('Type at least one line before printing.'); return; }
+  if (ebPrintToLaptop()) { ebRelayPrint(rlBuildLabelHTML(lines), 'Label: ' + lines[0]); return; }
   const win = window.open('', '_blank');
   if (!win) { alert('Pop-up blocked — allow pop-ups for this site to print the label.'); return; }
   win.document.write(rlBuildLabelHTML(lines));
