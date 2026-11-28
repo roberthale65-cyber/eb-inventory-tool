@@ -3179,7 +3179,7 @@ async function mkDraft(opts = {}){
     await mkLoad(); mkTab = 'Draft'; mkRender(); mkLoadPlan();
     const n = new Set((d.records || []).map(x => x.fields['EB Number'])).size, failed = (d.failed || []).length;
     const reposts = (d.records || []).filter(x => x.fields['Post type'] === 'Repost').length;
-    if(!n && !failed) mkStatusMsg('<strong>Nothing to draft</strong>' + (opts.skus ? 'Those pieces already have drafts waiting on the chosen channels.' : 'Every matching piece is already in the queue or was posted too recently (' + mkWaitText() + '). Out-of-season pieces aren't used as filler. Use <b>Pick pieces</b> to choose some anyway.'), 'amber');
+    if(!n && !failed) mkStatusMsg('<strong>Nothing to draft</strong>' + (opts.skus ? 'Those pieces already have drafts waiting on the chosen channels.' : 'Every matching piece is already in the queue or was posted too recently (' + mkWaitText() + '). Out-of-season pieces aren\'t used as filler. Use <b>Pick pieces</b> to choose some anyway.'), 'amber');
     else mkStatusMsg(n + ' piece' + (n === 1 ? '' : 's') + ' drafted' + (reposts ? ' (' + reposts + ' reworded repost' + (reposts === 1 ? '' : 's') + ')' : '') + ' — ready to review.' + (failed ? ' ' + failed + ' couldn\'t be drafted — try again later.' : ''), failed ? 'amber' : 'teal');
     return n > 0;
   } catch(e){ mkStatusMsg('<strong>Couldn\'t draft</strong>' + escHtml(e.message), 'rose'); return false; }
