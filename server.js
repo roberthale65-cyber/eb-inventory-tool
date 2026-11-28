@@ -5741,9 +5741,17 @@ function orSweep() {
 }
 // One follow-up, in the same thread, for a first email nobody answered: the next one due.
 let orFollowCtx = { at: 0, unchecked: new Set() }, orFollowing = false;
+// Follow-ups wait for a working day: not weekends, and not the holidays below, when a nudge
+// lands in a closed office's inbox and sinks (2026-11-20: 18 were due on Black Friday). A due
+// follow-up simply goes out on the next allowed day.
+const OR_NO_FOLLOWUP_DAYS = ['2026-11-26', '2026-11-27', '2026-12-24', '2026-12-25', '2026-12-31', '2027-01-01'];
+function orFollowUpDay(now = new Date()) {
+  const dow = now.toLocaleDateString('en-US', { weekday: 'short', timeZone: OR_TZ });
+  return dow !== 'Sat' && dow !== 'Sun' && !OR_NO_FOLLOWUP_DAYS.includes(orToday(now));
+}
 function orFollowUpHour() {
   const h = Number(new Date().toLocaleString('en-US', { hour: 'numeric', hour12: false, timeZone: OR_TZ })) % 24;
-  return h >= OR_FOLLOWUP_HOURS[0] && h < OR_FOLLOWUP_HOURS[1];
+  return orFollowUpDay() && h >= OR_FOLLOWUP_HOURS[0] && h < OR_FOLLOWUP_HOURS[1];
 }
 async function orFollowUpNext() {
   if (orFollowing || !orSendReady() || Date.now() - orFollowCtx.at > OR_FOLLOWUP_FRESH_MS || !orFollowUpHour()) return null;
