@@ -1943,6 +1943,67 @@ app.get('/orders/open', async (req, res) => {
   }
 });
 
+// ── Print relay (phone → laptop label printer) ────────────────
+// The label printer only connects by USB/Bluetooth, so a phone can't reach it. A phone sends
+// the label's HTML here; print-station.html, left open on the laptop the printer is plugged
+// into, asks for the next job every few seconds and prints it silently. Jobs live in memory
+// only (a restart drops anything still queued; they're short-lived) and never touch Airtable.
+const PRINT_QUEUED_TTL = 30 * 60 * 1000;   // a label not picked up in 30 min is dropped, not printed hours later
+const PRINT_KEEP_MS = 2 * 60 * 60 * 1000;  // finished jobs stay visible this long for the status check
+const PRINT_CLAIM_TIMEOUT = 3 * 60 * 1000; // picked up but never reported back → failed (not reprinted, to avoid doubles)
+const PRINT_STATION_ONLINE_MS = 45 * 1000;
+const PRINT_MAX_HTML = 400 * 1024, PRINT_MAX_QUEUED = 40;
+const printJobs = [];
+let printStation = { seen: 0, name: '' };
+function printTidy() {
+  const now = Date.now();
+  for (const j of printJobs) {
+    if (j.status === 'queued' && now - j.createdAt > PRINT_QUEUED_TTL) { j.status = 'expired'; j.html = ''; j.finishedAt = now; }
+    if (j.status === 'printing' && now - j.claimedAt > PRINT_CLAIM_TIMEOUT) { j.status = 'failed'; j.error = 'The print station never confirmed this one.'; j.html = ''; j.finishedAt = now; }
+  }
+  for (let i = printJobs.length - 1; i >= 0; i--) if (printJobs[i].finishedAt && now - printJobs[i].finishedAt > PRINT_KEEP_MS) printJobs.splice(i, 1);
+}
+const printStationOnline = () => Date.now() - printStation.seen < PRINT_STATION_ONLINE_MS;
+const printJobView = j => ({ id: j.id, title: j.title, status: j.status, error: j.error || '', createdAt: new Date(j.createdAt).toISOString() });
+app.get('/print/status', (req, res) => {
+  printTidy();
+  res.json({ online: printStationOnline(), station: printStation.name, lastSeen: printStation.seen ? new Date(printStation.seen).toISOString() : null, queued: printJobs.filter(j => j.status === 'queued').length });
+});
+app.post('/print/jobs', (req, res) => {
+  printTidy();
+  const html = String((req.body && req.body.html) || '');
+  const title = String((req.body && req.body.title) || 'Label').slice(0, 80);
+  if (!/^\s*<!DOCTYPE html>/i.test(html)) return res.status(400).json({ error: 'Not a label page.' });
+  if (html.length > PRINT_MAX_HTML) return res.status(413).json({ error: 'That label is too big to send.' });
+  if (printJobs.filter(j => j.status === 'queued').length >= PRINT_MAX_QUEUED) return res.status(429).json({ error: 'Too many labels are already waiting for the laptop printer.' });
+  const job = { id: crypto.randomBytes(8).toString('hex'), title, html, status: 'queued', createdAt: Date.now() };
+  printJobs.push(job);
+  res.json({ ...printJobView(job), stationOnline: printStationOnline() });
+});
+app.get('/print/jobs/:id', (req, res) => {
+  printTidy();
+  const job = printJobs.find(j => j.id === req.params.id);
+  if (!job) return res.status(404).json({ error: 'No such print job (the server may have restarted).' });
+  res.json({ ...printJobView(job), stationOnline: printStationOnline() });
+});
+// The print station's heartbeat: every call marks it online and hands it the oldest waiting job.
+app.post('/print/next', (req, res) => {
+  printTidy();
+  printStation = { seen: Date.now(), name: String((req.body && req.body.name) || 'Laptop').slice(0, 60) };
+  const job = printJobs.find(j => j.status === 'queued');
+  if (!job) return res.json({ job: null });
+  job.status = 'printing'; job.claimedAt = Date.now();
+  res.json({ job: { id: job.id, title: job.title, html: job.html } });
+});
+app.post('/print/jobs/:id/done', (req, res) => {
+  const job = printJobs.find(j => j.id === req.params.id);
+  if (!job) return res.status(404).json({ error: 'No such print job.' });
+  const ok = !!(req.body && req.body.ok);
+  job.status = ok ? 'done' : 'failed'; job.error = ok ? '' : String((req.body && req.body.error) || 'Print failed').slice(0, 300);
+  job.html = ''; job.finishedAt = Date.now();
+  res.json(printJobView(job));
+});
+
 // ── Version / health (verify what's actually deployed) ────────
 app.get('/version', (req, res) => res.json({ version: '2026-07-03-fixpack9', features: ['create-product idempotent by SKU (returns existing product instead of duplicating on retry/timeout)','drive-move-folder: publish→Published, sold→Sold (idempotent bucket move)','custom metaobjects for collapsed decoration/planter values (Grapevine/Pine/Candle/Lights/Galvanized Steel/Basket)', 'wreath material reuse-by-taxonomy-reference', 'plant-name + season + suitable-space on wreaths', 'inventory-set: @idempotent+changeFromQuantity (2026-04 fix)', 'wreath category fix', 'lighting GID swap fixed', 'resync-attributes(add-only+inventory)', 'plant-material=Artificial', 'care_instructions->custom.care_instructions', 'indoor_outdoor->custom.indoor_outdoor (universal multi-select; wreaths also get native suitable-space)', 'suggested_display->custom.suggested_display (multi-select surface/spot)', 'mark-sale: Sale/Clearance markdown (compare-at strikethrough + Sale/Clearance tag → tag-driven collections), apply/remove', 'webhooks/products-update: mirror Sale/Clearance markdowns made directly in Shopify back into Airtable (change-only reconcile)', 'local-only pieces: LOCAL delivery profile + requires_shipping kept on + auto notice/tag; /apply-local-only backfill; local-only items shown in /orders/open'] }));
 
