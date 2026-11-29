@@ -291,6 +291,19 @@ button:active{transform:scale(.97)}
 .mode-card.raw-label{border-top:3px solid var(--gold)}
 .mode-card.craft-tag{border-top:3px solid var(--rose)}
 .mode-card.show-pricing{border-top:3px solid var(--rose)}
+.mode-card.ship-cost{border-top:3px solid var(--teal)}
+.sc-card{background:var(--card);border:1.5px solid var(--border);border-radius:var(--radius);padding:16px;box-shadow:var(--shadow-sm);margin-top:12px}
+.sc-piece{font-size:13px;color:var(--text-muted);margin-bottom:12px;line-height:1.4}
+.sc-piece b{font-family:'Courier New',monospace;color:var(--teal)}
+.sc-big-label{font-size:11px;font-weight:800;color:var(--teal);letter-spacing:.06em;text-transform:uppercase}
+.sc-big{font-family:var(--font-display);font-size:40px;font-weight:700;color:var(--text);line-height:1.1;margin:2px 0 4px}
+.sc-sub{font-size:12px;color:var(--text-muted);margin-bottom:12px}
+.sc-split{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}
+.sc-split>div{background:var(--teal-bg);border-radius:var(--radius-sm);padding:10px 12px}
+.sc-k{font-size:10px;font-weight:800;color:var(--teal);text-transform:uppercase;letter-spacing:.05em}
+.sc-v{font-size:18px;font-weight:800;color:var(--text);margin-top:2px}
+.sc-note{font-size:12px;color:var(--text-muted);line-height:1.5}
+.sc-link{background:none;border:none;color:var(--teal);font-weight:800;font-size:12px;cursor:pointer;padding:6px 0}
 .sp-tabs{display:flex;gap:8px;margin-bottom:10px}
 .sp-tabs .btn{flex:1;min-height:40px}
 .sp-tabs .btn.selected{background:var(--rose-bg);border-color:var(--rose);color:var(--rose)}
@@ -600,6 +613,7 @@ button,a,label,select,input[type=checkbox],[onclick]{touch-action:manipulation}
     <div class="mode-card show-pricing" onclick="goTo('screen-show-pricing')"><span class="mode-icon">💲</span><div class="mode-title">Set show prices<span class="mk-count" id="sp-home-count" style="display:none"></span></div><div class="mode-desc">Scroll through listed pieces with no show price, look at the photos, set a price for each</div><div class="mode-arrow">→</div></div>
     <div class="mode-card marketing" onclick="goTo('screen-marketing')"><span class="mode-icon">📌</span><div class="mode-title">Marketing<span class="mk-count" id="mk-home-count" style="display:none"></span></div><div class="mode-desc">Review Pinterest, Instagram & Facebook posts drafted from the shop — approve once, they post</div><div class="mode-arrow">→</div></div>
     <div class="mode-card outreach" onclick="goTo('screen-outreach')"><span class="mode-icon">✉️</span><div class="mode-title">Outreach<span class="mk-count" id="or-home-count" style="display:none"></span></div><div class="mode-desc">Personal emails to realtors, salons &amp; sympathy partners. Review each draft, tap Send; replies and follow-ups are tracked for you</div><div class="mode-arrow">→</div></div>
+    <div class="mode-card ship-cost" onclick="goTo('screen-ship-cost')"><span class="mode-icon">📦</span><div class="mode-title">Shipping cost</div><div class="mode-desc">Look up any piece to see what it costs you to ship it, what the customer pays, and what you cover</div><div class="mode-arrow">→</div></div>
     <div class="mode-card readiness" onclick="goTo('screen-readiness')"><span class="mode-icon">&#x1F4CB;</span><div class="mode-title">Listing readiness</div><div class="mode-desc">See what each piece is missing before it can publish to Shopify</div><div class="mode-arrow">→</div></div>
     <div class="mode-card log-cost" onclick="goTo('screen-costs')"><span class="mode-icon">&#x1F9FE;</span><div class="mode-title">Log a cost</div><div class="mode-desc">Snap a receipt, log mileage, or enter manually — saved to Airtable</div><div class="mode-arrow">→</div></div>
     <div class="mode-card resync" onclick="goTo('screen-resync')"><span class="mode-icon">&#x21BB;</span><div class="mode-title">Re-sync to Shopify</div><div class="mode-desc">Push attribute &amp; inventory updates to an already-published piece — keeps title, photos &amp; price</div><div class="mode-arrow">→</div></div>
@@ -1631,6 +1645,17 @@ button,a,label,select,input[type=checkbox],[onclick]{touch-action:manipulation}
   </div>
 </div>
 
+<div id="screen-ship-cost" class="screen">
+  <div class="wizard-header">
+    <button class="hdr-nav-btn home-btn" onclick="goHome()" title="Home screen">⌂ Home</button>
+    <div class="wizard-title">Shipping cost</div>
+  </div>
+  <div class="wizard-body">
+    <div class="field"><label>Find a piece</label><div style="position:relative"><input type="text" id="sc-search" placeholder="🔍 Type EB number or name…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" style="width:100%;padding:11px 14px;font-size:16px;border:1.5px solid var(--border);border-radius:var(--radius-sm);outline:none;color:var(--text);box-sizing:border-box" oninput="scSearchInput(this.value)" onfocus="scSearchInput(this.value)" onblur="setTimeout(()=>{const r=document.getElementById('sc-results');if(r)r.style.display='none';},220)"><div id="sc-results" style="display:none;position:absolute;left:0;right:0;top:calc(100% + 2px);background:var(--card);border:1.5px solid var(--border);border-radius:var(--radius-sm);box-shadow:var(--shadow-md);max-height:300px;overflow-y:auto;z-index:500"></div></div></div>
+    <div id="sc-result"></div>
+  </div>
+</div>
+
 <div id="screen-marketing" class="screen">
   <div class="wizard-header">
     <div style="display:flex;gap:6px;flex-shrink:0"><button class="hdr-nav-btn home-btn" onclick="goHome()" title="Home screen">⌂ Home</button><button class="hdr-nav-btn hdr-back-step-btn" onclick="goBackStep()" title="Previous step" style="display:none">← Back</button></div>
@@ -1773,6 +1798,118 @@ function estimateShipping(l, w, h){
     }
   }
   return {box, cost:Math.round(cost*100)/100};
+}
+// ── SHIPPING COST LOOKUP ──
+// Shows what a piece costs Patti to ship. The number is Airtable's Shipping estimate ($),
+// set from the packed box (Normal Shipping) by estimateShipping above. It is NOT the
+// Shopify Ship Weight / Shipping Tier — those are a separate calculation that makes Shopify
+// charge the customer the discounted share. If a piece has a packed size but no saved
+// estimate, it's worked out here and can be saved; with no packed size, it can be entered.
+let scSelectedId = null, scEditing = false;
+function scInit(){
+  if(scSelectedId && !allRecords.some(r=>r.id===scSelectedId)) scSelectedId=null;
+  if(scSelectedId) scRender();
+  else document.getElementById('sc-result').innerHTML='';
+}
+function scSearchInput(q){
+  const lower=q.trim().toLowerCase();
+  const panel=document.getElementById('sc-results'); if(!panel) return;
+  const opts=allRecords.filter(r=>r.fields['EB Number']).map(r=>({value:r.id,label:pieceLabel(r.fields)}))
+    .filter(o=>!lower||srchHit(o.label,lower));
+  panel.innerHTML='';
+  opts.slice(0,50).forEach(o=>panel.appendChild(_ebResultItem(o,(recId,label)=>{
+    const inp=document.getElementById('sc-search'); inp.value=label; inp.blur();
+    panel.style.display='none';
+    scSelectedId=recId; scEditing=false; scRender();
+  })));
+  const msg=t=>{ const d=document.createElement('div'); d.style.cssText='padding:10px 14px;font-size:12px;color:var(--text-muted);text-align:center;font-style:italic'; d.textContent=t; panel.appendChild(d); };
+  if(!opts.length) msg(allRecords.length?'No piece matches "'+q.trim()+'"':'Pieces are still loading…');
+  else if(opts.length>50) msg((opts.length-50)+' more — type to narrow');
+  panel.style.display='block';
+}
+function scPackedDims(f){
+  const p=String(f['Normal Shipping']||'').split(/[×xX*]/).map(v=>parseFloat(v));
+  return (p.length===3&&p.every(v=>v>0))?p:null;
+}
+function scMoney(n){ return '$'+Number(n).toFixed(2); }
+function scRender(){
+  const out=document.getElementById('sc-result');
+  const rec=allRecords.find(r=>r.id===scSelectedId); if(!rec){ out.innerHTML=''; return; }
+  const f=rec.fields, dims=scPackedDims(f);
+  const sv=f['Shipping estimate ($)'];
+  const saved=(sv===''||sv==null)?null:Number(sv);
+  const calc=dims?estimateShipping(dims[0],dims[1],dims[2]):null;
+  const cost=saved!=null?saved:(calc?calc.cost:null);
+  const dRaw=f['Shipping discount (%)'];
+  const disc=(dRaw===''||dRaw==null)?0.5:Number(dRaw);   // blank = 50%, same as the Airtable formula
+  let h='<div class="sc-card"><div class="sc-piece"><b>'+escHtml(f['EB Number']||'')+'</b>'
+    +(f['Reference name']?' · '+escHtml(f['Reference name']):'')+(f['Status']?' · '+escHtml(f['Status']):'')+'</div>';
+  if(lpIsLocalOnly(f)) h+='<div class="info-card amber" style="margin-bottom:12px"><strong>Local only</strong>This piece is set to pickup or local delivery, so it isn&rsquo;t shipped. The estimate is just for reference.</div>';
+  h+='<div class="sc-big-label">Your cost to ship</div>';
+  if(cost!=null){
+    h+='<div class="sc-big">'+scMoney(cost)+'</div>';
+    h+='<div class="sc-sub">'+(saved!=null?'Estimate from Airtable':'Worked out from the packed box &mdash; not saved to Airtable yet')+'</div>';
+    h+='<div class="sc-split"><div><div class="sc-k">Customer pays</div><div class="sc-v">'+scMoney(cost*(1-disc))+'</div></div>'
+      +'<div><div class="sc-k">You cover ('+Math.round(disc*100)+'%)</div><div class="sc-v">'+scMoney(cost*disc)+'</div></div></div>';
+    if(dims){
+      const cuIn=dims[0]*dims[1]*dims[2];
+      h+='<div class="sc-note">&#128230; Packed box '+dims.join(' × ')+' in &middot; '
+        +(cuIn<=1728?'small box (1 cu ft or less), flat rate':'billed as '+Math.ceil(cuIn/166)+' lb for its size')+'</div>';
+    }
+    if(saved==null&&calc) h+='<div class="btn-row" style="margin-top:10px"><button class="btn-primary btn-full" onclick="scSaveEstimate()">&#128190; Save this estimate to Airtable</button></div>';
+    else if(saved!=null&&calc&&Math.abs(calc.cost-saved)>=0.01) h+='<div class="sc-note" style="margin-top:6px">Current rates for this box work out to '+scMoney(calc.cost)+'. <button class="sc-link" onclick="scSaveEstimate()">Update Airtable</button></div>';
+  } else {
+    h+='<div class="sc-big" style="font-size:24px;color:var(--text-muted)">No estimate yet</div>';
+    h+='<div class="sc-sub">'+(f['Normal Shipping']
+      ? 'The packed box size in Airtable (&ldquo;'+escHtml(f['Normal Shipping'])+'&rdquo;) can&rsquo;t be read. Enter it again below.'
+      : 'Enter the packed box size to get an estimate.')+'</div>';
+  }
+  const showEdit=scEditing||cost==null;
+  if(showEdit){
+    const v=dims||['','',''];
+    h+='<div class="section-label" style="margin-top:12px">Packed box size <span style="font-weight:400;font-size:11px;color:var(--text-muted)">&mdash; the box it ships in, not the piece</span></div>';
+    h+='<div class="grid-3">'+['Width','Height','Depth'].map((l,i)=>'<div class="field"><label>'+l+' (in)</label><input type="number" inputmode="decimal" id="sc-dim-'+i+'" value="'+v[i]+'" oninput="scDimHint()"></div>').join('')+'</div>';
+    h+='<div class="dim-hint" id="sc-dim-hint" style="display:none"></div>';
+    h+='<div class="btn-row"><button class="btn-primary btn-full" onclick="scSaveDims()">&#128190; Save box size to Airtable</button>'
+      +(cost!=null?'<button class="btn btn-full" onclick="scEditing=false;scRender()">Cancel</button>':'')+'</div>';
+  } else {
+    h+='<button class="sc-link" onclick="scEditing=true;scRender()">'+(dims?'Change packed box size':'Add packed box size')+'</button>';
+  }
+  h+='<div id="sc-save-status" class="sc-note" style="display:none;margin-top:8px"></div>';
+  h+='<div class="sc-note" style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px">Cheapest carrier to a mid-distance address from Omaha (zone 5), based on the packed box. Nearby orders cost less, coast to coast more. Shopify uses its own calculation to charge the customer their share.</div>';
+  out.innerHTML=h+'</div>';
+  if(showEdit) scDimHint();
+}
+function scDimVals(){ return [0,1,2].map(i=>parseFloat((document.getElementById('sc-dim-'+i)||{}).value)||0); }
+function scDimHint(){
+  const el=document.getElementById('sc-dim-hint'); if(!el) return;
+  const v=scDimVals(); const est=estimateShipping(v[0],v[1],v[2]);
+  if(!est){ el.style.display='none'; return; }
+  el.style.display='block'; el.className='dim-hint dh-ok';
+  el.innerHTML='&#128230; About '+scMoney(est.cost)+' to ship in a '+v.join(' × ')+' in box';
+}
+function scStatus(msg,color){ const ss=document.getElementById('sc-save-status'); if(ss){ ss.style.display='block'; ss.style.color=color; ss.textContent=msg; } }
+async function scWrite(fields){
+  const rec=allRecords.find(r=>r.id===scSelectedId); if(!rec) return;
+  scStatus('Saving to Airtable…','var(--text-muted)');
+  try{
+    await atWriteNow(rec.id, fields);
+    Object.assign(rec.fields, fields);
+    scEditing=false; scRender();
+    scStatus('✓ Saved to Airtable','var(--green-text)');
+    setTimeout(()=>{ const s2=document.getElementById('sc-save-status'); if(s2) s2.style.display='none'; },2500);
+  }catch(e){ scStatus('⚠ Not saved: '+e.message,'var(--red-text)'); }
+}
+function scSaveEstimate(){
+  const rec=allRecords.find(r=>r.id===scSelectedId); if(!rec) return;
+  const d=scPackedDims(rec.fields); const est=d&&estimateShipping(d[0],d[1],d[2]);
+  if(est) scWrite({'Shipping estimate ($)':est.cost});
+}
+function scSaveDims(){
+  const v=scDimVals();
+  if(!v.every(n=>n>0)){ scStatus('Enter all three box measurements.','var(--red-text)'); return; }
+  const est=estimateShipping(v[0],v[1],v[2]);
+  scWrite({'Normal Shipping':v.join('×'),'Shipping estimate ($)':est.cost});
 }
 let npMode = 'add';
 let npEditLoaded = false; // true once an existing piece's details are loaded into the form
@@ -2106,8 +2243,10 @@ function goTo(screenId) {
   if(screenId==='screen-craft-tag') cstInit();
   if(screenId==='screen-show-pricing') spInit();
   if(prevScreen==='screen-craft-fair' && screenId!=='screen-craft-fair') cfStopScan();
+  if(prevScreen==='screen-bin-mgmt' && screenId!=='screen-bin-mgmt') bmStopCamera(); // release the camera kept open between scans
   if(screenId==='screen-backlog') blOnScreenEnter();
   if(screenId==='screen-readiness') readinessRender();
+  if(screenId==='screen-ship-cost') scInit();
   if(screenId==='screen-marketing') mkInit();
   if(screenId==='screen-outreach') orInit();
   if(screenId==='screen-sold'){ if(msSaleDone) msReset(); else if(prevScreen!==screenId) document.getElementById('ms-sale-date').value=localISODate(); } // the date was set once at start-up
@@ -7091,8 +7230,7 @@ function bmOpenAssign(locKey) {
   const lblEl = document.getElementById('bm-assign-type-lbl');
   if (lblEl) lblEl.textContent = 'Assigning to ' + label;
   document.getElementById('bm-eb-input').value = '';
-  bmStopCamera();
-  document.getElementById('bm-camera-section').style.display = 'none';
+  bmPauseCamera();
   hideStatus('bm');
   bmRenderCurrentPieces();
   bmStep('assign');
@@ -7222,8 +7360,14 @@ async function bmRemovePiece(recordId) {
 }
 
 // ── Camera QR scanning ──
+// The camera is opened once per visit to Bin management and kept open (hidden) between
+// scans. Re-opening it for every scan made iPhones ask for camera permission each time.
+// bmPauseCamera hides it; bmStopCamera releases it (leaving the screen, or an error).
+function bmCameraLive() {
+  return !!bmCameraStream && bmCameraStream.getVideoTracks().some(t => t.readyState === 'live');
+}
 async function bmToggleCamera() {
-  if (bmScanActive) { bmStopCamera(); return; }
+  if (bmScanActive) { bmPauseCamera(); return; }
   if (typeof jsQR === 'undefined') {
     alert('Camera scanner not loaded. Type the EB number manually — it\'s usually printed right on the tag too.'); return;
   }
@@ -7231,10 +7375,15 @@ async function bmToggleCamera() {
   const btn = document.getElementById('bm-camera-btn');
   section.style.display = 'block';
   btn.textContent = '⏹'; btn.style.background = 'var(--red-border)';
+  document.getElementById('bm-scan-status').textContent = 'Point at an EB QR tag…';
   try {
-    bmCameraStream = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:'environment', width:{ideal:1280}, height:{ideal:960} } });
     const video = document.getElementById('bm-video');
-    video.srcObject = bmCameraStream;
+    if (!bmCameraLive()) {
+      bmCameraStream = await navigator.mediaDevices.getUserMedia({ video:{ facingMode:'environment', width:{ideal:1280}, height:{ideal:960} } });
+      video.srcObject = bmCameraStream;
+    } else if (video.srcObject !== bmCameraStream) {
+      video.srcObject = bmCameraStream;
+    }
     await video.play();
     bmScanActive = true;
     requestAnimationFrame(bmScanLoop);
@@ -7242,6 +7391,14 @@ async function bmToggleCamera() {
     document.getElementById('bm-scan-status').textContent = '⚠ Camera unavailable: ' + e.message;
     bmStopCamera();
   }
+}
+
+function bmPauseCamera() {
+  bmScanActive = false;
+  const video = document.getElementById('bm-video'); if (video) video.pause();
+  const section = document.getElementById('bm-camera-section'); if (section) section.style.display = 'none';
+  const btn = document.getElementById('bm-camera-btn');
+  if (btn) { btn.textContent = '📷'; btn.style.background = 'var(--teal)'; }
 }
 
 function bmStopCamera() {
@@ -7270,7 +7427,7 @@ function bmScanLoop() {
 }
 
 function bmHandleQRScan(data) {
-  bmStopCamera();
+  bmPauseCamera();
   document.getElementById('bm-scan-status').textContent = '✓ QR scanned!';
   const t = parseTagQR(data); // new tags (?eb=…), older /products/eb-… tags, or a bare EB number
   const ebNumber = t ? t.eb : String(data).toUpperCase();
