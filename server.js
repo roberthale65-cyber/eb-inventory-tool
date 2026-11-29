@@ -498,6 +498,22 @@ function withLocalOnlyNotice(html) {
   const s = html || '';
   return s.includes('eb-local-only') ? s : LOCAL_ONLY_NOTICE_HTML + s;
 }
+// Every listing ends with its EB number, so Patti and customers can match a Shopify page to the
+// tag on the piece. Idempotent: an existing footer is replaced, never doubled.
+const EB_ITEM_NUMBER_RE = /\s*<p class="eb-item-number">[\s\S]*?<\/p>/g;
+function ebNumberFromSku(sku) {
+  const m = String(sku || '').match(/^(EB-\d{2}[A-Z]{2}-[A-Z]{2,3}-\d{3})/i);
+  return m ? m[1].toUpperCase() : '';
+}
+function withItemNumber(html, sku) {
+  const eb = ebNumberFromSku(sku);
+  const s = String(html || '').replace(EB_ITEM_NUMBER_RE, '');
+  return eb ? s + '<p class="eb-item-number">Item number: ' + eb + '</p>' : s;
+}
+// Plain-text descriptions handed to Claude (marketing, SEO) don't need the item number.
+function stripItemNumberText(text) {
+  return String(text || '').replace(/\s*Item number:\s*EB-[A-Z0-9-]*\s*$/i, '');
+}
 function withLocalOnlyTag(tags) {
   const list = (Array.isArray(tags) ? tags : String(tags || '').split(',')).map(t => String(t).trim()).filter(Boolean);
   if (!list.some(t => t.toLowerCase() === LOCAL_ONLY_TAG)) list.push(LOCAL_ONLY_TAG);
@@ -1789,6 +1805,43 @@ app.post('/webhooks/products-update', async (req, res) => {
   }
 });
 
+// POST /backfill-item-numbers — one-off pass that ends every active listing's description with
+// its EB number (the same footer /create-product adds). Body: { dryRun: true } (default) reports
+// what would change; { dryRun: false } writes. Idempotent — listings that already end with the
+// right footer are skipped, so it is safe to run again.
+app.post('/backfill-item-numbers', async (req, res) => {
+  if (!shopifyAccessToken) return res.status(401).json({ error: 'Shopify is not connected on the server yet — open /auth once to connect.' });
+  const dryRun = (req.body || {}).dryRun !== false;
+  const out = { dryRun, checked: 0, updated: 0, alreadyDone: 0, noEbSku: [], failed: [], sample: null };
+  try {
+    let cursor = null;
+    do {
+      const d = await shopifyGraphql(`query($after:String){products(first:50,after:$after,query:"status:active"){nodes{id title descriptionHtml variants(first:1){nodes{sku}}} pageInfo{hasNextPage endCursor}}}`, { after: cursor });
+      const conn = d && d.data && d.data.products;
+      if (!conn) throw new Error('Shopify product query failed: ' + JSON.stringify((d && d.errors) || d));
+      for (const p of conn.nodes) {
+        out.checked++;
+        const sku = ((p.variants.nodes[0] || {}).sku) || '';
+        if (!ebNumberFromSku(sku)) { out.noEbSku.push(p.title); continue; }
+        const html = p.descriptionHtml || '';
+        const next = withItemNumber(html, sku);
+        if (next === html) { out.alreadyDone++; continue; }
+        if (!out.sample) out.sample = { title: p.title, sku, ending: next.slice(-160) };
+        if (dryRun) { out.updated++; continue; }
+        const pu = await shopifyGraphql(`mutation($product:ProductUpdateInput!){ productUpdate(product:$product){ userErrors { message } } }`, { product: { id: p.id, descriptionHtml: next } });
+        const errs = (pu && pu.errors) || (pu && pu.data && pu.data.productUpdate && pu.data.productUpdate.userErrors) || [];
+        if (errs.length) out.failed.push({ sku, error: errs.map(e => e.message).join(', ') });
+        else out.updated++;
+        await new Promise(r => setTimeout(r, 250)); // stay well under Shopify's rate limit
+      }
+      cursor = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
+    } while (cursor);
+    res.json(out);
+  } catch (e) {
+    res.status(500).json({ ...out, error: e.message });
+  }
+});
+
 // ── Make an existing listing local-only (backfill / fix) ──────────────────────
 // POST { sku }. Converts a live product to local-only, the same as publishing it fresh:
 // LOCAL delivery profile, requires_shipping back ON (so checkout offers pickup / local
@@ -2122,6 +2175,7 @@ async function createProduct(req, res) {
     fullDescription += '<p><strong>Dimensions:</strong> ' + dimensions + '</p>';
     fullDescription += '<p><em>Product dimensions are measured from tip to tip of leaves or flowers.</em></p>';
   }
+  fullDescription = withItemNumber(fullDescription, sku); // always last
   const productPayload = {
     product: {
       title, body_html: fullDescription, vendor: 'Eternal Blooms Designs', product_type: product_type || '', tags: localOnly ? withLocalOnlyTag(tags) : (tags || ''),
@@ -2769,7 +2823,7 @@ app.post('/recovery/generate-and-set-seo', async (req, res) => {
         if (!product) { results.push({ eb, status: 'not-found', reason: 'no Shopify product' }); continue; }
 
         const prodTitle = product.title || '';
-        const prodDesc  = (product.body_html || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g,' ').trim().slice(0, 400);
+        const prodDesc  = stripItemNumberText((product.body_html || '').replace(EB_ITEM_NUMBER_RE, '').replace(/<[^>]+>/g, ' ').replace(/\s+/g,' ').trim()).slice(0, 400);
 
         // Generate SEO meta via Claude
         const aiRes = await fetch('https://api.anthropic.com/v1/messages', {
@@ -3095,7 +3149,7 @@ async function mktShopifyCandidates() {
     const d = await shopifyGraphql(`query($after:String){products(first:100,after:$after,query:"status:active inventory_total:>0"){nodes{title handle onlineStoreUrl productType tags description(truncateAt:700) variants(first:1){nodes{sku}} media(first:30){nodes{... on MediaImage{image{url width height altText}} ... on Video{duration sources{url format width height}}}}} pageInfo{hasNextPage endCursor}}}`, { after: cursor });
     const conn = d && d.data && d.data.products;
     if (!conn) throw new Error('Shopify product query failed: ' + JSON.stringify((d && d.errors) || d));
-    out.push(...conn.nodes);
+    out.push(...conn.nodes.map(n => ({ ...n, description: stripItemNumberText(n.description) })));
     cursor = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
   } while (cursor);
   mktCandCache = { at: Date.now(), list: out };
