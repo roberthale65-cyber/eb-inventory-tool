@@ -303,6 +303,11 @@ button:active{transform:scale(.97)}
 .sc-k{font-size:10px;font-weight:800;color:var(--teal);text-transform:uppercase;letter-spacing:.05em}
 .sc-v{font-size:18px;font-weight:800;color:var(--text);margin-top:2px}
 .sc-note{font-size:12px;color:var(--text-muted);line-height:1.5}
+.sc-details{margin-top:14px;border-top:1px solid var(--border);padding-top:12px}
+.sc-row{display:flex;justify-content:space-between;gap:12px;font-size:13px;padding:5px 0;border-bottom:1px dashed var(--border)}
+.sc-row:last-of-type{border-bottom:none}
+.sc-row span:first-child{color:var(--text-muted)}
+.sc-row span:last-child{font-weight:700;color:var(--text);text-align:right}
 .sc-link{background:none;border:none;color:var(--teal);font-weight:800;font-size:12px;cursor:pointer;padding:6px 0}
 .sp-tabs{display:flex;gap:8px;margin-bottom:10px}
 .sp-tabs .btn{flex:1;min-height:40px}
@@ -1876,9 +1881,29 @@ function scRender(){
     h+='<button class="sc-link" onclick="scEditing=true;scRender()">'+(dims?'Change packed box size':'Add packed box size')+'</button>';
   }
   h+='<div id="sc-save-status" class="sc-note" style="display:none;margin-top:8px"></div>';
+  h+=scDetailsHtml(f);
   h+='<div class="sc-note" style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px">Cheapest carrier to a mid-distance address from Omaha (zone 5), based on the packed box. Nearby orders cost less, coast to coast more. Shopify uses its own calculation to charge the customer their share.</div>';
   out.innerHTML=h+'</div>';
   if(showEdit) scDimHint();
+}
+// Everything Airtable holds about the piece's size and weight, so Patti doesn't have to open
+// Shopify (whose weight is a shipping-tier code, not the real weight).
+function scDetailsHtml(f){
+  const has=v=>v!==''&&v!=null;
+  const row=(k,v)=>'<div class="sc-row"><span>'+k+'</span><span>'+v+'</span></div>';
+  const miss='<span style="color:var(--text-muted);font-weight:400">not entered</span>';
+  const w=f['Width (in)'],ht=f['Height (in)'],d=f['Depth (in)'];
+  const size=[w,ht,d].some(has)?[w,ht,d].map(v=>has(v)?v:'?').join(' × ')+' in':miss;
+  const oz=f['Item weight (oz)'];
+  const tierLb=f['Shopify Ship Weight (lb)'], tier=f['Shipping Tier'];
+  let h='<div class="sc-details"><div class="sc-big-label" style="margin-bottom:4px">Size &amp; weight in Airtable</div>';
+  h+=row('Piece size (W × H × D)',size);
+  h+=row('Real weight',has(oz)?escHtml(ozToLbOzStr(oz)):miss);
+  h+=row('Packed box',has(f['Normal Shipping'])?escHtml(String(f['Normal Shipping']))+' in':miss);
+  if(has(f['Aggressive Compression'])) h+=row('Compressed box',escHtml(String(f['Aggressive Compression']))+' in');
+  h+=row('Shopify weight (tier code)',has(tierLb)?escHtml(String(tierLb))+' lb'+(has(tier)?' &middot; '+escHtml(String(tier)):''):miss);
+  h+='<div class="sc-note" style="margin-top:6px">The Shopify weight is a code that picks the shipping rate, not what the piece weighs. Use the real weight and packed box when you buy a label.</div></div>';
+  return h;
 }
 function scDimVals(){ return [0,1,2].map(i=>parseFloat((document.getElementById('sc-dim-'+i)||{}).value)||0); }
 function scDimHint(){
