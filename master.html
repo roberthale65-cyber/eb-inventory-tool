@@ -308,6 +308,10 @@ button:active{transform:scale(.97)}
 .sc-row:last-of-type{border-bottom:none}
 .sc-row span:first-child{color:var(--text-muted)}
 .sc-row span:last-child{font-weight:700;color:var(--text);text-align:right}
+.sc-zip{margin-top:12px;background:var(--teal-bg);border-radius:var(--radius-sm);padding:10px 12px}
+.sc-zip label{display:block;font-size:11px;font-weight:800;color:var(--teal);text-transform:uppercase;letter-spacing:.05em;margin-bottom:6px}
+.sc-zip input{width:100%;box-sizing:border-box;padding:9px 12px;font-size:16px;border:1.5px solid var(--border);border-radius:var(--radius-sm);margin-bottom:6px}
+.sc-zip-cost{font-size:20px;font-weight:800;color:var(--text);margin-bottom:2px}
 .sc-link{background:none;border:none;color:var(--teal);font-weight:800;font-size:12px;cursor:pointer;padding:6px 0}
 .sp-tabs{display:flex;gap:8px;margin-bottom:10px}
 .sp-tabs .btn{flex:1;min-height:40px}
@@ -1804,13 +1808,50 @@ function estimateShipping(l, w, h){
   }
   return {box, cost:Math.round(cost*100)/100};
 }
+// ── SHIPPING BY DESTINATION ZIP ──
+// The saved estimate above is a zone-5 average. For a quote to a real address, the Shipping cost
+// screen maps the ZIP's first 3 digits to a USPS zone from Omaha (681) and prices the packed box
+// on that zone's ladder. SHIP_ZONES_681[n] = zone for 3-digit prefix n ('0' = not a valid ZIP);
+// from postcalc.usps.com/DomesticZoneChart, origin 681. SHIP_ZONE_LADDERS = cheapest Pirate Ship
+// rate per zone at each DIM weight, quoted 2026-11-30 from 68142 (UPS uses its own zones, close
+// to USPS's). To refresh: re-quote the same box sizes at pirateship.com/rates and edit the numbers.
+const SHIP_ZONES_681='0000068888666666666666666666666666666666666666776666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666655555555555555555555555555555556556665666666666666666666666665666666666660656566666665555556666666655555555555555555555555555555505555566566555666555556556655565555555555555666655566665566667666666666666060660655505555555555555555555554555544445545555555555555544555555555555555504544455500555555555555555555555555555555444444444444444444445555555544445444454423223233222222211000333333333044404404344444444444340333444333344444003333434400444444445055545555564444444444443434444440434444444404334444330022334333334444403330223332443333334411022122333334000000550555555055555044444444444444440544444444044444444544445555444455555550555555555555565555444555555544444444444545555000454455444555555666605555555500666605660550066500005505555455555555000666066606606666666660666666666666666666606666666667776777777766667766666677777089676676666666676760666666688888';
+const SHIP_ZONE_LADDERS={
+  1:{small:6.41,ladder:[[11,10.39],[16,11.74],[20,12.03],[21,15.25],[24,18.52],[28,19.15],[35,20.18],[45,24.04],[63,56.01],[90,69.27]]},
+  2:{small:6.41,ladder:[[11,10.39],[16,11.74],[20,12.03],[21,15.25],[24,18.52],[28,19.15],[35,20.18],[45,24.04],[63,56.01],[90,69.27]]},
+  3:{small:6.63,ladder:[[11,11.16],[16,12.67],[20,13.82],[21,17.75],[24,22.17],[28,23.65],[35,24.79],[45,29.99],[63,64.34],[90,80.83]]},
+  4:{small:7.01,ladder:[[11,13.71],[16,15.50],[20,19.11],[21,21.27],[24,27.56],[28,29.91],[35,32.61],[45,41.91],[63,80.71],[90,99.82]]},
+  5:{small:8.38,ladder:[[11,15.36],[16,17.76],[20,19.11],[21,21.27],[24,27.56],[28,29.91],[35,32.61],[45,41.91],[63,80.71],[90,99.82]]},
+  6:{small:10.13,ladder:[[11,19.30],[16,24.61],[20,25.49],[21,29.73],[24,39.03],[28,42.70],[35,47.26],[45,61.78],[63,101.80],[90,126.27]]},
+  7:{small:10.98,ladder:[[11,19.80],[16,25.50],[20,25.99],[21,30.73],[24,39.03],[28,42.70],[35,47.26],[45,61.78],[63,101.80],[90,126.27]]},
+  8:{small:16.30,ladder:[[11,33.28],[16,39.59],[20,70.72],[21,79.58],[24,112.48],[28,125.96],[35,143.72],[45,176.12],[63,224.51],[90,293.65]]}
+};
+function shipZoneForZip(zip){
+  const m=String(zip||'').trim().match(/^(\d{3})\d{2}(?:-?\d{4})?$/); if(!m) return null;
+  const z=+SHIP_ZONES_681[+m[1]]; return z>0 ? Math.min(z,8) : 0;
+}
+function shipInterp(L, dw){
+  if(dw<=L[0][0]) return L[0][1];
+  for(let i=0;i<L.length-1;i++){ const a=L[i], b=L[i+1]; if(dw<=b[0]) return a[1]+(dw-a[0])*(b[1]-a[1])/(b[0]-a[0]); }
+  const a=L[L.length-2], b=L[L.length-1]; return b[1]+(dw-b[0])*(b[1]-a[1])/(b[0]-a[0]);
+}
+// {zone, cost} for a packed box shipped to zip; null = bad dims or ZIP shape; zone 0 = unknown prefix.
+function estimateShippingToZip(l, w, h, zip){
+  l=parseFloat(l); w=parseFloat(w); h=parseFloat(h);
+  if(!(l>0 && w>0 && h>0)) return null;
+  const zone=shipZoneForZip(zip); if(zone==null) return null;
+  if(!zone) return {zone:0, cost:null};
+  const Z=SHIP_ZONE_LADDERS[zone], cuIn=l*w*h;
+  const cost=cuIn<=1728 ? Z.small : shipInterp(Z.ladder, Math.ceil(cuIn/166));
+  return {zone, cost:Math.round(cost*100)/100};
+}
 // ── SHIPPING COST LOOKUP ──
 // Shows what a piece costs Patti to ship. The number is Airtable's Shipping estimate ($),
 // set from the packed box (Normal Shipping) by estimateShipping above. It is NOT the
 // Shopify Ship Weight / Shipping Tier — those are a separate calculation that makes Shopify
 // charge the customer the discounted share. If a piece has a packed size but no saved
 // estimate, it's worked out here and can be saved; with no packed size, it can be entered.
-let scSelectedId = null, scEditing = false;
+let scSelectedId = null, scEditing = false, scZip = '';
 function scInit(){
   if(scSelectedId && !allRecords.some(r=>r.id===scSelectedId)) scSelectedId=null;
   if(scSelectedId) scRender();
@@ -1860,6 +1901,9 @@ function scRender(){
       const cuIn=dims[0]*dims[1]*dims[2];
       h+='<div class="sc-note">&#128230; Packed box '+dims.join(' × ')+' in &middot; '
         +(cuIn<=1728?'small box (1 cu ft or less), flat rate':'billed as '+Math.ceil(cuIn/166)+' lb for its size')+'</div>';
+      h+='<div class="sc-zip"><label for="sc-zip">Shipping to a ZIP code?</label>'
+        +'<input type="text" id="sc-zip" inputmode="numeric" maxlength="10" placeholder="e.g. 90210" autocomplete="off" value="'+escHtml(scZip)+'" oninput="scZip=this.value;scZipUpdate()">'
+        +'<div id="sc-zip-out" class="sc-note"></div></div>';
     }
     if(saved==null&&calc) h+='<div class="btn-row" style="margin-top:10px"><button class="btn-primary btn-full" onclick="scSaveEstimate()">&#128190; Save this estimate to Airtable</button></div>';
     else if(saved!=null&&calc&&Math.abs(calc.cost-saved)>=0.01) h+='<div class="sc-note" style="margin-top:6px">Current rates for this box work out to '+scMoney(calc.cost)+'. <button class="sc-link" onclick="scSaveEstimate()">Update Airtable</button></div>';
@@ -1882,9 +1926,23 @@ function scRender(){
   }
   h+='<div id="sc-save-status" class="sc-note" style="display:none;margin-top:8px"></div>';
   h+=scDetailsHtml(f);
-  h+='<div class="sc-note" style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px">Cheapest carrier to a mid-distance address from Omaha (zone 5), based on the packed box. Nearby orders cost less, coast to coast more. Shopify uses its own calculation to charge the customer their share.</div>';
+  h+='<div class="sc-note" style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px">The saved estimate is the cheapest carrier to a mid-distance address from Omaha (zone 5), based on the packed box. Add a ZIP above for a closer number. Shopify uses its own calculation to charge the customer their share.</div>';
   out.innerHTML=h+'</div>';
   if(showEdit) scDimHint();
+  scZipUpdate();
+}
+function scZipUpdate(){
+  const out=document.getElementById('sc-zip-out'); if(!out) return;
+  const rec=allRecords.find(r=>r.id===scSelectedId); const d=rec&&scPackedDims(rec.fields);
+  const zip=scZip.trim();
+  if(!d||!zip){ out.innerHTML='Type the buyer&rsquo;s ZIP for a closer price than the average.'; return; }
+  if(!/^\d{5}(-?\d{4})?$/.test(zip)){ out.innerHTML=zip.length<5?'Keep typing&hellip;':'Enter a 5-digit ZIP code.'; return; }
+  const est=estimateShippingToZip(d[0],d[1],d[2],zip);
+  if(!est||!est.zone){ out.innerHTML='&#9888; That ZIP isn&rsquo;t one we can price. Check it in Pirate Ship.'; return; }
+  const dRaw=rec.fields['Shipping discount (%)'];
+  const disc=(dRaw===''||dRaw==null)?0.5:Number(dRaw);
+  out.innerHTML='<div class="sc-zip-cost">About '+scMoney(est.cost)+'</div>'
+    +'To '+escHtml(zip.slice(0,5))+' (zone '+est.zone+(est.zone===1?', local':est.zone>=7?', far':'')+'). Customer pays '+scMoney(est.cost*(1-disc))+', you cover '+scMoney(est.cost*disc)+'. Pirate Ship has the exact price.';
 }
 // Everything Airtable holds about the piece's size and weight, so Patti doesn't have to open
 // Shopify (whose weight is a shipping-tier code, not the real weight).
