@@ -2972,7 +2972,10 @@ const MKT_THEMES = [
 // everything else in marketing drafts, the weekly group post and outreach emails, and the theme
 // stays in season through `until` even past its calendar end. Asked for 2026-11-05: Christmas
 // pieces over all other listings until the end of December. Set to null to turn it off.
-const MKT_FOCUS = { theme: 'Christmas', until: '2026-12-31' };
+// cooldownDays (2026-12-01): shorter per-channel waits for focus pieces while the focus lasts, so
+// Christmas pieces already posted in November come back on Facebook and Instagram before the
+// holiday instead of waiting the usual 45 / 30 days. Channels not listed keep their normal wait.
+const MKT_FOCUS = { theme: 'Christmas', until: '2026-12-31', cooldownDays: { Facebook: 21, Instagram: 14 } };
 // Year-round angles Patti can pick by hand; not on the calendar.
 const MKT_EXTRA_THEMES = [
   { name: 'Everyday', tags: /all[_ ]?season|everyday/ },
@@ -3037,11 +3040,14 @@ function mktAutoTheme(p, now = new Date()) {
 const MKT_COOLDOWN_MS = 30 * MKT_DAY_MS;
 const MKT_COOLDOWN_DAYS = { Pinterest: 14, Instagram: 30, Facebook: 45 };
 const mktMediaCount = p => ((p && p.media && p.media.nodes) || []).filter(n => n && ((n.image && n.image.url) || n.sources)).length;
-function mktCooldownMs(ch, p) {
+function mktCooldownMs(ch, p, now = Date.now()) {
   if (ch === 'Pinterest' && p && mktMediaCount(p) < 2) return MKT_COOLDOWN_MS; // nothing new to pin
-  return (MKT_COOLDOWN_DAYS[ch] || 30) * MKT_DAY_MS;
+  const normal = (MKT_COOLDOWN_DAYS[ch] || 30) * MKT_DAY_MS;
+  const focusDays = MKT_FOCUS && MKT_FOCUS.cooldownDays && MKT_FOCUS.cooldownDays[ch];
+  if (focusDays && p && mktFocusFit(p, new Date(now))) return Math.min(normal, focusDays * MKT_DAY_MS);
+  return normal;
 }
-const mktDue = (h, ch, p, now = Date.now()) => !h || (!h.open && now - h.last >= mktCooldownMs(ch, p));
+const mktDue = (h, ch, p, now = Date.now()) => !h || (!h.open && now - h.last >= mktCooldownMs(ch, p, now));
 // Everyday / all-season pieces come back in the automatic drafts no sooner than this after their
 // last post on any channel, so they stay visible all year without crowding the seasonal pieces.
 const MKT_EVERGREEN_GAP_MS = 42 * MKT_DAY_MS;
@@ -3576,7 +3582,7 @@ app.get('/marketing/plan', async (req, res) => {
       return { ...c, pieces: mine.length, neverPosted: mine.filter(x => !x.everPosted).length, due: mine.filter(x => x.everPosted && Object.values(x.channels).some(ch => ch.due)).length };
     });
     const focus = mktFocus();
-    res.json({ calendar, focus: focus ? { theme: focus.theme, until: focus.until } : null, themes: MKT_ALL_THEMES.map(t => t.name), cooldownDays: MKT_COOLDOWN_MS / MKT_DAY_MS, cooldownByChannel: MKT_COOLDOWN_DAYS, pieces });
+    res.json({ calendar, focus: focus ? { theme: focus.theme, until: focus.until, cooldownDays: MKT_FOCUS.cooldownDays || null } : null, themes: MKT_ALL_THEMES.map(t => t.name), cooldownDays: MKT_COOLDOWN_MS / MKT_DAY_MS, cooldownByChannel: MKT_COOLDOWN_DAYS, pieces });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 

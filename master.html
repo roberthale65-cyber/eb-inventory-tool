@@ -2894,7 +2894,9 @@ function mkSchedulePoll(){
 function mkWaitText(){
   const w = (mkPlan && mkPlan.cooldownByChannel) || null;
   if(!w) return ((mkPlan && mkPlan.cooldownDays) || 30) + ' days';
-  return Object.keys(w).map((ch, i) => ch + ' ' + w[ch] + (i ? '' : ' days')).join(', ');
+  const f = (mkPlan && mkPlan.focus && mkPlan.focus.cooldownDays) || null;
+  const t = Object.keys(w).map((ch, i) => ch + ' ' + w[ch] + (i ? '' : ' days')).join(', ');
+  return f ? t + ' (' + mkPlan.focus.theme + ' pieces until ' + mkPlan.focus.until + ': ' + Object.keys(f).map(ch => ch + ' ' + f[ch]).join(', ') + ')' : t;
 }
 function mkStatusMsg(msg, type){
   const el = document.getElementById('mk-status');
