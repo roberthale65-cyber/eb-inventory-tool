@@ -14,6 +14,7 @@ const fetch = (url, { timeout, ...opts } = {}) => {
 };
 const FETCH_VIDEO_TIMEOUT_MS = 20 * 60 * 1000;
 const FormData = require('form-data'); // streaming multipart for staged video uploads
+const { CLAUDE_URL, CLAUDE_MODEL, CLAUDE_FAST_MODEL, claudeHeaders, claudeBody, claudeReplyText } = require('./lib/claude');
  
 const app = express();
 app.use(cors({
@@ -1407,14 +1408,14 @@ Return ONLY valid JSON in exactly this shape, with no markdown, no code fences, 
   }
 
   try {
-    const r = await fetch('https://api.anthropic.com/v1/messages', {
+    const r = await fetch(CLAUDE_URL, {
       method: 'POST',
-      headers: { 'x-api-key': ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-      body: JSON.stringify({ model: 'claude-sonnet-4-5', max_tokens: 1200, messages: [{ role: 'user', content: messageContent }] })
+      headers: claudeHeaders(ANTHROPIC_API_KEY, CLAUDE_MODEL),
+      body: claudeBody({ model: CLAUDE_MODEL, maxTokens: 6000, messages: [{ role: 'user', content: messageContent }] })
     });
     const data = await r.json();
     if (!r.ok) return res.status(r.status).json({ error: data.error?.message || 'Anthropic API error' });
-    const raw = data.content && data.content[0] && data.content[0].text ? data.content[0].text.trim() : '';
+    const raw = claudeReplyText(data);
     // Model is asked for {"title","description","seo_meta"} JSON; parse tolerantly and fall back to raw text.
     let title = '', description = '', seo_meta = '';
     const s = raw.indexOf('{'), e = raw.lastIndexOf('}');
@@ -1441,14 +1442,14 @@ app.post('/cleanup-text', async (req, res) => {
   const { text } = req.body;
   if (!text || !text.trim()) return res.status(400).json({ error: 'text is required' });
   try {
-    const r = await fetch('https://api.anthropic.com/v1/messages', {
+    const r = await fetch(CLAUDE_URL, {
       method: 'POST',
-      headers: { 'x-api-key': ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-      body: JSON.stringify({ model: 'claude-haiku-4-5-20251001', max_tokens: 200, messages: [{ role: 'user', content: `Fix any spelling and grammar errors in the text below. Keep the same meaning, tone, and style. Use sentence case: capitalize only the first word of each sentence and proper nouns (names, places, brands). Do NOT use Title Case — do not capitalize every word. Return ONLY the corrected text with no explanation, no quotes, no preamble.\n\n${text}` }] })
+      headers: claudeHeaders(ANTHROPIC_API_KEY, CLAUDE_FAST_MODEL),
+      body: claudeBody({ model: CLAUDE_FAST_MODEL, maxTokens: 2000, messages: [{ role: 'user', content: `Fix any spelling and grammar errors in the text below. Keep the same meaning, tone, and style. Use sentence case: capitalize only the first word of each sentence and proper nouns (names, places, brands). Do NOT use Title Case — do not capitalize every word. Return ONLY the corrected text with no explanation, no quotes, no preamble.\n\n${text}` }] })
     });
     const data = await r.json();
     if (!r.ok) return res.status(r.status).json({ error: data.error?.message || 'Anthropic API error' });
-    const cleaned = data.content && data.content[0] && data.content[0].text ? data.content[0].text.trim() : text;
+    const cleaned = claudeReplyText(data) || text;
     res.json({ text: cleaned });
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
@@ -1459,14 +1460,14 @@ app.post('/spellcheck-name', async (req, res) => {
   const { text } = req.body;
   if (!text || !text.trim()) return res.json({ original: '', corrected: '', changed: false });
   try {
-    const r = await fetch('https://api.anthropic.com/v1/messages', {
+    const r = await fetch(CLAUDE_URL, {
       method: 'POST',
-      headers: { 'x-api-key': ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-      body: JSON.stringify({ model: 'claude-haiku-4-5-20251001', max_tokens: 100, messages: [{ role: 'user', content: `You are a spell-checker for handcrafted floral arrangement names. Fix any spelling errors in the name below. Preserve the original capitalization style and meaning exactly. Return ONLY the corrected name — no explanation, no quotes, no extra words. If there are no errors, return it unchanged.\n\nName: ${text.trim()}` }] })
+      headers: claudeHeaders(ANTHROPIC_API_KEY, CLAUDE_FAST_MODEL),
+      body: claudeBody({ model: CLAUDE_FAST_MODEL, maxTokens: 2000, messages: [{ role: 'user', content: `You are a spell-checker for handcrafted floral arrangement names. Fix any spelling errors in the name below. Preserve the original capitalization style and meaning exactly. Return ONLY the corrected name — no explanation, no quotes, no extra words. If there are no errors, return it unchanged.\n\nName: ${text.trim()}` }] })
     });
     const data = await r.json();
     if (!r.ok) return res.status(r.status).json({ error: data.error?.message || 'Anthropic API error' });
-    const corrected = data.content?.[0]?.text?.trim() || text.trim();
+    const corrected = claudeReplyText(data) || text.trim();
     res.json({ original: text.trim(), corrected, changed: corrected !== text.trim() });
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
@@ -1519,14 +1520,14 @@ If you cannot read a value clearly, use null for numbers and "" for strings.`;
   }
 
   try {
-    const r = await fetch('https://api.anthropic.com/v1/messages', {
+    const r = await fetch(CLAUDE_URL, {
       method: 'POST',
-      headers: { 'x-api-key': ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-      body: JSON.stringify({ model: 'claude-sonnet-4-5', max_tokens: 500, messages: [{ role: 'user', content: messageContent }] })
+      headers: claudeHeaders(ANTHROPIC_API_KEY, CLAUDE_MODEL),
+      body: claudeBody({ model: CLAUDE_MODEL, maxTokens: 4000, messages: [{ role: 'user', content: messageContent }] })
     });
     const data = await r.json();
     if (!r.ok) return res.status(r.status).json({ error: data.error?.message || 'Anthropic API error' });
-    const rawText = data.content && data.content[0] && data.content[0].text ? data.content[0].text.trim() : '{}';
+    const rawText = claudeReplyText(data) || '{}';
     const cleaned = rawText.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/```\s*$/i, '').trim();
     let parsed;
     try { parsed = JSON.parse(cleaned); } catch(parseErr) { return res.status(422).json({ error: 'Could not parse receipt — try a clearer photo or enter manually.', raw: rawText }); }
@@ -2826,11 +2827,11 @@ app.post('/recovery/generate-and-set-seo', async (req, res) => {
         const prodDesc  = stripItemNumberText((product.body_html || '').replace(EB_ITEM_NUMBER_RE, '').replace(/<[^>]+>/g, ' ').replace(/\s+/g,' ').trim()).slice(0, 400);
 
         // Generate SEO meta via Claude
-        const aiRes = await fetch('https://api.anthropic.com/v1/messages', {
+        const aiRes = await fetch(CLAUDE_URL, {
           method: 'POST',
-          headers: { 'x-api-key': ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-          body: JSON.stringify({
-            model: 'claude-haiku-4-5-20251001', max_tokens: 200,
+          headers: claudeHeaders(ANTHROPIC_API_KEY, CLAUDE_FAST_MODEL),
+          body: claudeBody({
+            model: CLAUDE_FAST_MODEL, maxTokens: 2000,
             messages: [{ role: 'user', content:
               `Write a Google SEO meta description for this handmade floral product listing.\n` +
               `- Must be 140-160 characters (count carefully)\n` +
@@ -2844,7 +2845,7 @@ app.post('/recovery/generate-and-set-seo', async (req, res) => {
           })
         });
         const aiData = await aiRes.json();
-        const seoMeta = ((aiData.content && aiData.content[0] && aiData.content[0].text) || '').trim();
+        const seoMeta = claudeReplyText(aiData);
         if (!seoMeta) { results.push({ eb, status: 'ai-failed', reason: 'empty AI response' }); continue; }
 
         // Write to Airtable
@@ -3090,7 +3091,7 @@ const mktCache = { records: null, at: 0, loading: null, savedDuringLoad: new Map
 // Social post and checklist drafts use Haiku (2026-11-01, was Sonnet 4.5): short copy from a
 // fixed brief, at about 1/30 of the cost. Haiku 5.5 thinks first (low effort keeps that brief), so
 // the answer is read from the text blocks, not content[0], and max_tokens leaves room for thinking.
-const MKT_DRAFT_MODEL = 'claude-haiku-5-5';
+const MKT_DRAFT_MODEL = CLAUDE_FAST_MODEL; // claude-haiku-5-5, set in lib/claude.js
 function claudeText(data) {
   if (data.stop_reason === 'max_tokens') throw new Error('Claude ran out of room before finishing the draft');
   if (data.stop_reason === 'refusal') throw new Error('Claude declined to write this draft');
@@ -3999,14 +4000,14 @@ async function brandHasLogo(frame) {
     { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: fs.readFileSync(frame).toString('base64') } },
     { type: 'text', text: 'This is a product photo. The Eternal Blooms logo is a line drawing of a magnolia flower beside the words "Eternal Blooms" in flowing script, usually white, often across the lower part of the picture. Is that logo, or the words "Eternal Blooms" as a watermark, visible in this image? Answer only YES or NO.' }
   ];
-  const r = await fetch('https://api.anthropic.com/v1/messages', {
+  const r = await fetch(CLAUDE_URL, {
     method: 'POST',
-    headers: { 'x-api-key': ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-    body: JSON.stringify({ model: 'claude-haiku-4-5-20251001', max_tokens: 5, messages: [{ role: 'user', content }] })
+    headers: claudeHeaders(ANTHROPIC_API_KEY, CLAUDE_FAST_MODEL),
+    body: claudeBody({ model: CLAUDE_FAST_MODEL, maxTokens: 1500, messages: [{ role: 'user', content }] })
   });
   const data = await r.json();
   if (!r.ok) throw new Error((data.error && data.error.message) || 'Anthropic API error');
-  return /^\s*yes/i.test((data.content && data.content[0] && data.content[0].text) || '');
+  return /^\s*yes/i.test(claudeReplyText(data));
 }
 
 // The ffmpeg filter that lays the logo (with a soft shadow for light backgrounds) over a photo
