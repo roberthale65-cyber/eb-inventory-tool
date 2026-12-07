@@ -1,0 +1,32 @@
+# Weekly check of outside-service deadlines (Claude model retirements, Shopify and Meta API
+# versions, Node.js support). Opens a GitHub issue for anything due within 60 days and asks for
+# approval before any update; see scripts/deadline-watch.js and lib/deadlines.js.
+name: Deadline watch
+
+on:
+  schedule:
+    - cron: '17 14 * * 1' # Mondays, 8:17 am Omaha time (14:17 UTC in winter)
+  workflow_dispatch:
+
+concurrency:
+  group: deadline-watch
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: node scripts/deadline-watch.js
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SERVER_URL: ${{ vars.SERVER_URL }}
+          APP_KEY: ${{ secrets.APP_KEY }}

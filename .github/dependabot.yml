@@ -1,0 +1,17 @@
+# Weekly update pull requests for the server's npm packages and the GitHub Actions it uses
+# (2026-12-07). Each one waits for review and merge: nothing updates on its own.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
