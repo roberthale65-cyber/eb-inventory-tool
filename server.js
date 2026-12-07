@@ -32,7 +32,7 @@ app.use(cors({
 // APP_KEY the server stays open, as before.
 const APP_KEY = process.env.APP_KEY || '';
 const APP_OPEN = [
-  /^\/(health|version|airtable-usage)$/,                       // read-only status
+  /^\/(health|health\/deadlines|version|airtable-usage)$/,     // read-only status
   /^\/(auth|drive-auth|pinterest-auth|meta-auth)(\/callback)?$/, // OAuth: opened as pages, checked by each provider
   /^\/webhooks\//,                                            // Shopify, checked by HMAC
   /^\/marketing\/media\//,                                     // fetched by Pinterest, Instagram and Facebook
@@ -61,6 +61,9 @@ app.use((req, res, next) => atCallCtx.run({ source: req.method + ' ' + req.path.
 const SHOPIFY_API_KEY    = process.env.SHOPIFY_API_KEY;
 const SHOPIFY_API_SECRET = process.env.SHOPIFY_API_SECRET;
 const SHOPIFY_STORE      = process.env.SHOPIFY_STORE;
+// Every Shopify Admin API call uses this version. Shopify supports each one for about 12 months;
+// GET /health/deadlines and the weekly Deadline watch issue warn before it runs out.
+const SHOPIFY_API_VERSION = process.env.SHOPIFY_API_VERSION || '2026-04';
 const SERVER_URL         = process.env.SERVER_URL;
 const ANTHROPIC_API_KEY  = process.env.ANTHROPIC_API_KEY;
 const GOOGLE_CLIENT_ID   = process.env.GOOGLE_CLIENT_ID;
@@ -305,7 +308,7 @@ const TAX_LOCATION = {'Balcony':10160,'Bathroom':10161,'Bedroom':10162,"Children
 const TAX_PLANT = {'Aeonium':7842,'Allium':7843,'Alocasia':7844,'Aloe vera':20438,'Amaryllis':7846,'Anthurium':7847,'Aralia':7848,'Aubergine':8603,'Bamboo':20439,'Basil':8604,'Bay leaves':8605,'Begonia':8532,'Bell pepper':8606,'Bird of paradise':8533,'Bonsai':7849,'Bougainvillea':7850,'Boxwood':20440,'Cactus':7852,'Calathea':7853,'Cherry':20441,'Cherry tomato':8607,'Chervil':8608,'Chives':8609,'Chrysanthemum':7855,'Cilantro':8610,'Coriander':8611,'Cotton':20442,'Courgette':8612,'Crocus':8534,'Cucumber':8613,'Curry leaves':8614,'Cyclamen':8535,'Daffodil':8536,'Dahlia':7856,'Daisy':8537,'Dandelion':8538,'Dill':8615,'Echeveria':7857,'Echinacea':20814,'Edelweiss':7858,'Eucalyptus':20443,'Fennel':8616,'Fern':8540,'Ficus':7859,'Fir':7860,'Forsythia':8541,'Galanthus':7861,'Gardenia':8542,'Geranium':8543,'Grape vine':8617,'Grass':20444,'Hibiscus':8544,'Honeysuckle':8546,'Hosta':8545,'Hyacinth':8547,'Hydrangea':7863,'Ivy':7864,'Jasmine':20815,'Lavender':20816,'Lily':8548,'Magnolia':7865,'Marigold':8549,'Marjoram':8618,'Mint':20819,'Miscanthus sinensis':7866,'Monstera':7867,'Olive':20445,'Orchid':7869,'Oregano':8620,'Other':20448,'Palm':7870,'Pampas grass':7871,'Pansy':8550,'Papyrus':7872,'Parsley':8621,'Peony':7873,'Petunia':8551,'Phalaenopsis':7874,'Philodendron':7875,'Pine':20446,'Poinsettia':7876,'Protea':7877,'Ranunculus':7878,'Rose':20447,'Rosemary':20820,'Rubber plant':8552,'Sage':8623,'Sansevieria':7880,'Spider plant':8553,'Sunflower':20817,'Sweet pea':8555,'Tarragon':8624,'Thyme':8625,'Tomato':20821,'Tulip':8556,'Venus flytrap':8557,'Violet':20818,'Water lily':7881,'Weeping fig':8559,'Wildflower':7882,'Willow':770,'Yarrow':8560,'Yucca':8561,'Zamioculcas':7883,'Zinnia':8562};
 
 function shopifyGraphql(query, variables){
-  return fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/graphql.json`, {
+  return fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`, {
     method: 'POST',
     headers: { 'X-Shopify-Access-Token': shopifyAccessToken, 'Content-Type': 'application/json' },
     body: JSON.stringify({ query, variables })
@@ -726,6 +729,24 @@ async function addExifOrientation(files) {
   return files;
 }
 
+// ── Deadline watch ───────────────────────────────────────────
+// When each outside service the server depends on (Claude models, Shopify API version, Meta Graph
+// API version, Node.js) stops working as it does today: see lib/deadlines.js. Read weekly by the
+// "Deadline watch" GitHub Action, which opens an issue for anything due within 60 days.
+// Cached for 6 hours (?fresh=1 to re-check): it reads three public pages and asks Shopify once.
+const { checkDeadlines } = require('./lib/deadlines');
+const deadlineCache = { at: 0, result: null };
+app.get('/health/deadlines', async (req, res) => {
+  try {
+    if (!deadlineCache.result || req.query.fresh === '1' || Date.now() - deadlineCache.at > 6 * 60 * 60 * 1000) {
+      deadlineCache.result = await checkDeadlines({ fetch, shopifyGraphql,
+        claudeModels: [CLAUDE_MODEL, CLAUDE_FAST_MODEL], shopifyVersion: SHOPIFY_API_VERSION, metaVersion: META_GRAPH_VERSION });
+      deadlineCache.at = Date.now();
+    }
+    res.json(deadlineCache.result);
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 // ── Health check ─────────────────────────────────────────────
 app.get('/health', async (req, res) => {
   const checks = {
@@ -740,7 +761,7 @@ app.get('/health', async (req, res) => {
     Object.assign(checks, healthShopify.checks);
   } else if (shopifyAccessToken) {
     try {
-      const r = await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/shop.json`, {
+      const r = await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/shop.json`, {
         headers: { 'X-Shopify-Access-Token': shopifyAccessToken }
       });
       checks.shopify = r.ok ? 'ok' : 'error ' + r.status;
@@ -1336,10 +1357,10 @@ app.post('/airtable/bins', async (req, res) => {
 
 // ── Helper: look up collection ID by handle ──────────────────
 async function getCollectionId(handle) {
-  const customRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/custom_collections.json?handle=${handle}`, { headers: { 'X-Shopify-Access-Token': shopifyAccessToken } });
+  const customRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/custom_collections.json?handle=${handle}`, { headers: { 'X-Shopify-Access-Token': shopifyAccessToken } });
   const customData = await customRes.json();
   if (customData.custom_collections && customData.custom_collections.length > 0) return customData.custom_collections[0].id;
-  const smartRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/smart_collections.json?handle=${handle}`, { headers: { 'X-Shopify-Access-Token': shopifyAccessToken } });
+  const smartRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/smart_collections.json?handle=${handle}`, { headers: { 'X-Shopify-Access-Token': shopifyAccessToken } });
   const smartData = await smartRes.json();
   if (smartData.smart_collections && smartData.smart_collections.length > 0) return smartData.smart_collections[0].id;
   return null;
@@ -1567,7 +1588,7 @@ app.post('/mark-sold', async (req, res) => {
     }
     const soldCollectionId = await getCollectionId('sold-portfolio');
     if (soldCollectionId) {
-      await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/collects.json`, {
+      await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/collects.json`, {
         method: 'POST',
         headers: { 'X-Shopify-Access-Token': shopifyAccessToken, 'Content-Type': 'application/json' },
         body: JSON.stringify({ collect: { product_id: productId, collection_id: soldCollectionId } })
@@ -1899,7 +1920,7 @@ app.get('/orders/open', async (req, res) => {
   try {
     // 1) Fetch open, unfulfilled orders from Shopify (most recent first).
     const fields = 'id,name,email,created_at,cancelled_at,fulfillment_status,shipping_address,line_items';
-    const url = `https://${SHOPIFY_STORE}/admin/api/2026-04/orders.json?status=open&fulfillment_status=unshipped&limit=250&fields=${encodeURIComponent(fields)}`;
+    const url = `https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/orders.json?status=open&fulfillment_status=unshipped&limit=250&fields=${encodeURIComponent(fields)}`;
     const oRes = await fetch(url, { headers: { 'X-Shopify-Access-Token': shopifyAccessToken } });
     if (!oRes.ok) {
       const body = await oRes.text().catch(() => '');
@@ -2189,7 +2210,7 @@ async function createProduct(req, res) {
   };
   if (meta_description) productPayload.product.metafields_global_description_tag = meta_description;
   try {
-    const r = await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/products.json`, {
+    const r = await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/products.json`, {
       method: 'POST',
       headers: { 'X-Shopify-Access-Token': shopifyAccessToken, 'Content-Type': 'application/json' },
       body: JSON.stringify(productPayload)
@@ -2199,14 +2220,14 @@ async function createProduct(req, res) {
     const productId = data.product.id;
     const inventoryItemId = data.product.variants[0].inventory_item_id;
     const variantRestId = data.product.variants[0].id;
-    const locRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/locations.json`, { headers: { 'X-Shopify-Access-Token': shopifyAccessToken } });
+    const locRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/locations.json`, { headers: { 'X-Shopify-Access-Token': shopifyAccessToken } });
     const locData = await locRes.json();
     const locationId = locData.locations && locData.locations[0] && locData.locations[0].id;
     if (locationId) {
       // Connect the inventory item to the location first. set.json fails on an
       // unconnected item, which is why new products were landing at 0 available.
       // An already-connected item returns 422 — safe to ignore.
-      await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/inventory_levels/connect.json`, {
+      await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/inventory_levels/connect.json`, {
         method: 'POST',
         headers: { 'X-Shopify-Access-Token': shopifyAccessToken, 'Content-Type': 'application/json' },
         body: JSON.stringify({ location_id: locationId, inventory_item_id: inventoryItemId })
@@ -2351,7 +2372,7 @@ async function createProduct(req, res) {
       try {
         const collectionId = await getCollectionId(handle);
         if (!collectionId) { collectionResults.push({ handle, status: 'not found' }); continue; }
-        const collectRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/collects.json`, {
+        const collectRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/collects.json`, {
           method: 'POST',
           headers: { 'X-Shopify-Access-Token': shopifyAccessToken, 'Content-Type': 'application/json' },
           body: JSON.stringify({ collect: { product_id: productId, collection_id: collectionId } })
@@ -2446,7 +2467,7 @@ app.post('/resync-attributes', async (req, res) => {
     let inventory = null;
     const qty = (quantity != null && quantity !== '' && Number.isFinite(Number(quantity))) ? Math.max(0, Math.round(Number(quantity))) : 1;
     if (inventoryItemId) {
-      const locRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/locations.json`, { headers: { 'X-Shopify-Access-Token': shopifyAccessToken } });
+      const locRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/locations.json`, { headers: { 'X-Shopify-Access-Token': shopifyAccessToken } });
       const locData = await locRes.json();
       const locationId = locData.locations && locData.locations[0] && locData.locations[0].id;
       if (locationId) {
@@ -2507,7 +2528,7 @@ app.post('/shopify-add-video', async (req, res) => {
 
     // 2. Ask Shopify for a GCS staged upload slot (POST = multipart form upload)
     const stageMutation = `mutation stagedUploadsCreate($input:[StagedUploadInput!]!){stagedUploadsCreate(input:$input){stagedTargets{url resourceUrl parameters{name value}}userErrors{field message}}}`;
-    const stageRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/graphql.json`, {
+    const stageRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`, {
       method: 'POST',
       headers: { 'X-Shopify-Access-Token': shopifyAccessToken, 'Content-Type': 'application/json' },
       body: JSON.stringify({ query: stageMutation, variables: {
@@ -2555,7 +2576,7 @@ app.post('/shopify-add-video', async (req, res) => {
     // 5. Attach the confirmed GCS resource to the Shopify product
     const gidProductId = String(productId).startsWith('gid://') ? String(productId) : `gid://shopify/Product/${productId}`;
     const mediaMutation = `mutation productCreateMedia($media:[CreateMediaInput!]!,$productId:ID!){productCreateMedia(media:$media,productId:$productId){media{id alt mediaContentType status}mediaUserErrors{field message}}}`;
-    const mediaRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/graphql.json`, {
+    const mediaRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`, {
       method: 'POST',
       headers: { 'X-Shopify-Access-Token': shopifyAccessToken, 'Content-Type': 'application/json' },
       body: JSON.stringify({ query: mediaMutation, variables: {
@@ -2576,7 +2597,7 @@ app.post('/shopify-add-video', async (req, res) => {
     if (position === 'after_hero' && videoMediaId) {
       try {
         const reorderMutation = `mutation productReorderMedia($id:ID!,$moves:[MoveInput!]!){productReorderMedia(id:$id,moves:$moves){mediaUserErrors{field message}}}`;
-        const reorderRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/graphql.json`, {
+        const reorderRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`, {
           method: 'POST',
           headers: { 'X-Shopify-Access-Token': shopifyAccessToken, 'Content-Type': 'application/json' },
           body: JSON.stringify({ query: reorderMutation, variables: {
@@ -2663,7 +2684,7 @@ app.post('/recovery/backfill-meta', async (req, res) => {
       try {
         // Look up product ID by handle
         const prodRes  = await fetch(
-          `https://${SHOPIFY_STORE}/admin/api/2026-04/products.json?handle=${encodeURIComponent(handle)}&fields=id`,
+          `https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/products.json?handle=${encodeURIComponent(handle)}&fields=id`,
           { headers: { 'X-Shopify-Access-Token': shopifyAccessToken } }
         );
         const prodData = await prodRes.json();
@@ -2676,7 +2697,7 @@ app.post('/recovery/backfill-meta', async (req, res) => {
 
         // Fetch the global description_tag metafield
         const mfRes  = await fetch(
-          `https://${SHOPIFY_STORE}/admin/api/2026-04/products/${productId}/metafields.json?namespace=global&key=description_tag`,
+          `https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/products/${productId}/metafields.json?namespace=global&key=description_tag`,
           { headers: { 'X-Shopify-Access-Token': shopifyAccessToken } }
         );
         const mfData = await mfRes.json();
@@ -2725,7 +2746,7 @@ app.get('/shopify-product-id', async (req, res) => {
   if (!handle) return res.status(400).json({ error: 'handle required' });
   try {
     const r = await fetch(
-      `https://${SHOPIFY_STORE}/admin/api/2026-04/products.json?handle=${encodeURIComponent(handle)}&fields=id`,
+      `https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/products.json?handle=${encodeURIComponent(handle)}&fields=id`,
       { headers: { 'X-Shopify-Access-Token': shopifyAccessToken } }
     );
     const d = await r.json();
@@ -2744,7 +2765,7 @@ app.post('/shopify-update-meta', async (req, res) => {
   try {
     // Resolve product ID from handle
     const prodRes = await fetch(
-      `https://${SHOPIFY_STORE}/admin/api/2026-04/products.json?handle=${encodeURIComponent(productHandle)}&fields=id`,
+      `https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/products.json?handle=${encodeURIComponent(productHandle)}&fields=id`,
       { headers: { 'X-Shopify-Access-Token': shopifyAccessToken } }
     );
     const prodData = await prodRes.json();
@@ -2753,7 +2774,7 @@ app.post('/shopify-update-meta', async (req, res) => {
 
     // Check for existing description_tag metafield
     const mfRes = await fetch(
-      `https://${SHOPIFY_STORE}/admin/api/2026-04/products/${productId}/metafields.json?namespace=global&key=description_tag`,
+      `https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/products/${productId}/metafields.json?namespace=global&key=description_tag`,
       { headers: { 'X-Shopify-Access-Token': shopifyAccessToken } }
     );
     const mfData = await mfRes.json();
@@ -2762,13 +2783,13 @@ app.post('/shopify-update-meta', async (req, res) => {
     let shopifyRes;
     if (existing) {
       shopifyRes = await fetch(
-        `https://${SHOPIFY_STORE}/admin/api/2026-04/products/${productId}/metafields/${existing.id}.json`,
+        `https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/products/${productId}/metafields/${existing.id}.json`,
         { method: 'PUT', headers: { 'X-Shopify-Access-Token': shopifyAccessToken, 'Content-Type': 'application/json' },
           body: JSON.stringify({ metafield: { id: existing.id, value: metaDescription } }) }
       );
     } else {
       shopifyRes = await fetch(
-        `https://${SHOPIFY_STORE}/admin/api/2026-04/products/${productId}/metafields.json`,
+        `https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/products/${productId}/metafields.json`,
         { method: 'POST', headers: { 'X-Shopify-Access-Token': shopifyAccessToken, 'Content-Type': 'application/json' },
           body: JSON.stringify({ metafield: { namespace: 'global', key: 'description_tag', value: metaDescription, type: 'single_line_text_field' } }) }
       );
@@ -2817,7 +2838,7 @@ app.post('/recovery/generate-and-set-seo', async (req, res) => {
 
       try {
         // Get Shopify product title + description
-        const prodRes  = await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/products.json?handle=${encodeURIComponent(handle)}&fields=id,title,body_html`,
+        const prodRes  = await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/products.json?handle=${encodeURIComponent(handle)}&fields=id,title,body_html`,
           { headers: { 'X-Shopify-Access-Token': shopifyAccessToken } });
         const prodData = await prodRes.json();
         const product  = prodData.products && prodData.products[0];
@@ -2855,16 +2876,16 @@ app.post('/recovery/generate-and-set-seo', async (req, res) => {
         });
 
         // Update Shopify metafield
-        const mfRes     = await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/products/${product.id}/metafields.json?namespace=global&key=description_tag`,
+        const mfRes     = await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/products/${product.id}/metafields.json?namespace=global&key=description_tag`,
           { headers: { 'X-Shopify-Access-Token': shopifyAccessToken } });
         const mfData    = await mfRes.json();
         const existingMf = mfData.metafields && mfData.metafields[0];
         if (existingMf) {
-          await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/products/${product.id}/metafields/${existingMf.id}.json`,
+          await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/products/${product.id}/metafields/${existingMf.id}.json`,
             { method: 'PUT', headers: { 'X-Shopify-Access-Token': shopifyAccessToken, 'Content-Type': 'application/json' },
               body: JSON.stringify({ metafield: { id: existingMf.id, value: seoMeta } }) });
         } else {
-          await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/products/${product.id}/metafields.json`,
+          await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/products/${product.id}/metafields.json`,
             { method: 'POST', headers: { 'X-Shopify-Access-Token': shopifyAccessToken, 'Content-Type': 'application/json' },
               body: JSON.stringify({ metafield: { namespace: 'global', key: 'description_tag', value: seoMeta, type: 'single_line_text_field' } }) });
         }
@@ -2891,14 +2912,14 @@ async function ensureOrderWebhook() {
   if (!SERVER_URL) { console.warn('orders webhook: SERVER_URL not set — cannot register callback address.'); return; }
   const address = `${SERVER_URL.replace(/\/$/, '')}/webhooks/orders-create`;
   try {
-    const listRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/webhooks.json?topic=orders/create&limit=250`, {
+    const listRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/webhooks.json?topic=orders/create&limit=250`, {
       headers: { 'X-Shopify-Access-Token': shopifyAccessToken }
     });
     const listData = await listRes.json();
     if (!listRes.ok) { console.warn('orders webhook: could not list existing webhooks —', JSON.stringify(listData.errors || listData)); return; }
     const existing = (listData.webhooks || []).find(w => w.address === address);
     if (existing) { console.log(`orders webhook: already registered (#${existing.id}) → ${address}`); return; }
-    const createRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/webhooks.json`, {
+    const createRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/webhooks.json`, {
       method: 'POST',
       headers: { 'X-Shopify-Access-Token': shopifyAccessToken, 'Content-Type': 'application/json' },
       body: JSON.stringify({ webhook: { topic: 'orders/create', address, format: 'json' } })
@@ -2917,14 +2938,14 @@ async function ensureProductWebhook() {
   if (!SERVER_URL) { console.warn('products webhook: SERVER_URL not set — cannot register callback address.'); return; }
   const address = `${SERVER_URL.replace(/\/$/, '')}/webhooks/products-update`;
   try {
-    const listRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/webhooks.json?topic=products/update&limit=250`, {
+    const listRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/webhooks.json?topic=products/update&limit=250`, {
       headers: { 'X-Shopify-Access-Token': shopifyAccessToken }
     });
     const listData = await listRes.json();
     if (!listRes.ok) { console.warn('products webhook: could not list existing webhooks —', JSON.stringify(listData.errors || listData)); return; }
     const existing = (listData.webhooks || []).find(w => w.address === address);
     if (existing) { console.log(`products webhook: already registered (#${existing.id}) → ${address}`); return; }
-    const createRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/2026-04/webhooks.json`, {
+    const createRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/webhooks.json`, {
       method: 'POST',
       headers: { 'X-Shopify-Access-Token': shopifyAccessToken, 'Content-Type': 'application/json' },
       body: JSON.stringify({ webhook: { topic: 'products/update', address, format: 'json' } })
@@ -3853,7 +3874,8 @@ async function pinUploadVideo(videoUrl) {
 // encrypted in the Airtable "Server State" table with a key derived from META_APP_SECRET.
 const META_APP_ID     = process.env.META_APP_ID;
 const META_APP_SECRET = process.env.META_APP_SECRET;
-const META_GRAPH       = 'https://graph.facebook.com/' + (process.env.META_GRAPH_VERSION || 'v23.0');
+const META_GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v23.0'; // watched by /health/deadlines
+const META_GRAPH       = 'https://graph.facebook.com/' + META_GRAPH_VERSION;
 const META_GRAPH_VIDEO = META_GRAPH.replace('//graph.', '//graph-video.');
 const META_SCOPES = 'pages_show_list,pages_read_engagement,pages_manage_posts,instagram_basic,instagram_content_publish,business_management';
 // The app uses Facebook Login for Business, which logs in with a saved configuration (made in the
