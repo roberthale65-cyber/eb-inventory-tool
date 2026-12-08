@@ -16,6 +16,6 @@
     "form-data": "^4.0.1",
     "imapflow": "^1.7.8",
     "node-fetch": "^3.3.2",
-    "nodemailer": "^6.10.1"
+    "nodemailer": "^10.6.3"
   }
 }
