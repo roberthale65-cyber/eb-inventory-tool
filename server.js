@@ -1865,55 +1865,141 @@ app.post('/backfill-item-numbers', async (req, res) => {
   }
 });
 
-// POST /backfill-alt-text — fills in alt text on every non-archived product's photos and videos,
-// from the product title (see lib/alt-text.js). Only blank alt text or a bare file name
-// ("IMG_0609.MOV") is replaced; alt text someone wrote by hand is left alone.
-// Body: { dryRun: true } (default) reports what would change; { dryRun: false } writes.
-// Idempotent — safe to run again, e.g. after a batch of new listings.
-app.post('/backfill-alt-text', async (req, res) => {
-  if (!shopifyAccessToken) return res.status(401).json({ error: 'Shopify is not connected on the server yet — open /auth once to connect.' });
-  const dryRun = (req.body || {}).dryRun !== false;
-  const out = { dryRun, products: 0, media: 0, toUpdate: 0, updated: 0, alreadyHasAlt: 0, notReady: 0, failed: [], sample: [] };
-  const pending = [];
-  const flush = async () => {
-    const batch = pending.splice(0, pending.length);
-    if (!batch.length || dryRun) return;
-    const r = await shopifyGraphql(`mutation($files:[FileUpdateInput!]!){ fileUpdate(files:$files){ files { id } userErrors { field message } } }`, { files: batch.map(b => ({ id: b.id, alt: b.alt })) });
-    const errs = (r && r.errors) || (r && r.data && r.data.fileUpdate && r.data.fileUpdate.userErrors) || [];
-    if (errs.length) out.failed.push({ products: [...new Set(batch.map(b => b.product))], error: errs.map(e => e.message).join(', ') });
-    else out.updated += batch.length;
-    await new Promise(r => setTimeout(r, 500)); // stay well under Shopify's rate limit
-  };
-  try {
-    let cursor = null;
-    do {
-      const d = await shopifyGraphql(`query($after:String){products(first:10,after:$after,query:"-status:archived"){nodes{title media(first:60){nodes{id alt mediaContentType status}}} pageInfo{hasNextPage endCursor}}}`, { after: cursor });
-      const conn = d && d.data && d.data.products;
-      if (!conn) throw new Error('Shopify product query failed: ' + JSON.stringify((d && d.errors) || d));
-      for (const p of conn.nodes) {
-        out.products++;
-        let imageIndex = 0;
-        for (const m of p.media.nodes) {
-          out.media++;
-          const kind = m.mediaContentType;
-          const alt = mediaAlt(p.title, kind, kind === 'IMAGE' ? imageIndex : 0);
-          if (kind === 'IMAGE') imageIndex++;
-          if (!needsAlt(m.alt)) { out.alreadyHasAlt++; continue; }
-          if (m.status !== 'READY') { out.notReady++; continue; }
-          if (!alt) continue;
-          out.toUpdate++;
-          if (out.sample.length < 6) out.sample.push({ before: m.alt || '', after: alt });
-          pending.push({ id: m.id, alt, product: p.title });
-          if (pending.length >= 25) await flush();
+// /backfill-alt-text — fills in alt text on every non-archived product's photos from the product
+// title (see lib/alt-text.js). Only blank alt text or a bare file name ("IMG_0609.MOV") is
+// replaced; alt text someone wrote by hand is left alone. Idempotent — safe to run again.
+//
+// Photos are written one at a time through the REST product-image endpoint, which needs only
+// write_products. (GraphQL fileUpdate would need write_files, which the Listing Tool app's token
+// doesn't have.) At Shopify's REST pace of ~2 calls a second a full store takes about 30 minutes,
+// so a real run works in the background:
+//   POST { dryRun: true } (default) — counts, a sample, and the videos that still need alt text
+//   POST { dryRun: false, limit?: N } — starts the job (optionally only the first N products that
+//        need it); answers at once with 202
+//   GET — the job's progress and result
+// Videos can't be changed through REST; they're listed (media id + alt) so they can be fixed
+// with fileUpdate from a token that has write_files. New videos already get alt text on upload.
+let altTextJob = null;
+
+async function scanAltText(limit) {
+  const scan = { products: 0, media: 0, alreadyHasAlt: 0, notReady: 0, images: [], videos: [] };
+  let cursor = null, productsWithWork = 0;
+  do {
+    const d = await shopifyGraphql(`query($after:String){products(first:10,after:$after,query:"-status:archived"){nodes{legacyResourceId title media(first:60){nodes{id alt mediaContentType status}}} pageInfo{hasNextPage endCursor}}}`, { after: cursor });
+    const conn = d && d.data && d.data.products;
+    if (!conn) throw new Error('Shopify product query failed: ' + JSON.stringify((d && d.errors) || d));
+    for (const p of conn.nodes) {
+      if (limit && productsWithWork >= limit) return scan;
+      scan.products++;
+      let imageIndex = 0, hasWork = false;
+      for (const m of p.media.nodes) {
+        scan.media++;
+        const kind = m.mediaContentType;
+        const alt = mediaAlt(p.title, kind, kind === 'IMAGE' ? imageIndex : 0);
+        if (kind === 'IMAGE') imageIndex++;
+        if (!needsAlt(m.alt)) { scan.alreadyHasAlt++; continue; }
+        if (m.status !== 'READY') { scan.notReady++; continue; }
+        if (!alt) continue;
+        hasWork = true;
+        if (kind === 'IMAGE') {
+          scan.images.push({ productId: p.legacyResourceId, before: m.alt || '', alt, title: p.title });
+        } else {
+          scan.videos.push({ id: m.id, before: m.alt || '', alt });
         }
       }
-      cursor = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
-    } while (cursor);
-    await flush();
-    res.json(out);
-  } catch (e) {
-    res.status(500).json({ ...out, error: e.message });
+      if (hasWork) productsWithWork++;
+    }
+    cursor = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
+  } while (cursor);
+  return scan;
+}
+
+// REST image ids aren't the GraphQL media ids, so each product's photos are read back from REST
+// (in position order, the same order mediaAlt numbers them) and only the ones still missing
+// alt text are written. Returns { updated, failed: [messages] }.
+async function restCall(method, path, body) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const r = await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}${path}`, {
+      method,
+      headers: { 'X-Shopify-Access-Token': shopifyAccessToken, 'Content-Type': 'application/json' },
+      ...(body ? { body: JSON.stringify(body) } : {})
+    });
+    if (r.status === 429) { await new Promise(res => setTimeout(res, (Number(r.headers.get('retry-after')) || 2) * 1000)); continue; }
+    const text = await r.text().catch(() => '');
+    if (!r.ok) throw new Error(`HTTP ${r.status} ${text.slice(0, 200)}`);
+    return text ? JSON.parse(text) : {};
   }
+  throw new Error('rate limited 4 times');
+}
+
+async function fixProductPhotoAlt(productId, title) {
+  const out = { updated: 0, failed: [] };
+  const data = await restCall('GET', `/products/${productId}/images.json`);
+  const imgs = (data.images || []).slice().sort((a, b) => (a.position || 0) - (b.position || 0));
+  for (let i = 0; i < imgs.length; i++) {
+    if (!needsAlt(imgs[i].alt)) continue;
+    const alt = mediaAlt(title, 'IMAGE', i);
+    if (!alt) continue;
+    try {
+      await restCall('PUT', `/products/${productId}/images/${imgs[i].id}.json`, { image: { id: imgs[i].id, alt } });
+      out.updated++;
+    } catch (e) { out.failed.push(`image ${imgs[i].id}: ${e.message}`); }
+    await new Promise(r => setTimeout(r, 550)); // REST allows ~2 calls a second
+  }
+  return out;
+}
+
+app.get('/backfill-alt-text', (req, res) => {
+  if (!altTextJob) return res.json({ status: 'not started since the last restart' });
+  res.json(altTextJob);
+});
+
+app.post('/backfill-alt-text', async (req, res) => {
+  if (!shopifyAccessToken) return res.status(401).json({ error: 'Shopify is not connected on the server yet — open /auth once to connect.' });
+  const body = req.body || {};
+  const dryRun = body.dryRun !== false;
+  const limit = Number.isFinite(Number(body.limit)) && Number(body.limit) > 0 ? Math.floor(Number(body.limit)) : 0;
+  if (!dryRun && altTextJob && altTextJob.status === 'running') return res.status(409).json({ error: 'A run is already going — GET /backfill-alt-text for progress.', job: altTextJob });
+  if (dryRun) {
+    try {
+      const s = await scanAltText(limit);
+      return res.json({ dryRun: true, products: s.products, media: s.media, alreadyHasAlt: s.alreadyHasAlt, notReady: s.notReady,
+        imagesToUpdate: s.images.length, sample: s.images.slice(0, 6).map(i => ({ before: i.before, after: i.alt })),
+        videosNeedingAlt: s.videos.length, videos: s.videos });
+    } catch (e) { return res.status(500).json({ error: e.message }); }
+  }
+  altTextJob = { status: 'running', startedAt: new Date().toISOString(), limit: limit || null, imagesToUpdate: null, updated: 0, failed: [], videosNeedingAlt: null, videos: [] };
+  const job = altTextJob;
+  res.status(202).json({ started: true, check: 'GET /backfill-alt-text', job });
+  (async () => {
+    try {
+      const s = await scanAltText(limit);
+      job.imagesToUpdate = s.images.length;
+      job.videosNeedingAlt = s.videos.length;
+      job.videos = s.videos;
+      const byProduct = new Map();
+      for (const img of s.images) if (!byProduct.has(img.productId)) byProduct.set(img.productId, img.title);
+      job.productsToUpdate = byProduct.size;
+      job.productsDone = 0;
+      for (const [productId, title] of byProduct) {
+        try {
+          const r = await fixProductPhotoAlt(productId, title);
+          job.updated += r.updated;
+          for (const f of r.failed) { job.failedCount = (job.failedCount || 0) + 1; if (job.failed.length < 50) job.failed.push({ title, error: f }); }
+        } catch (e) {
+          job.failedCount = (job.failedCount || 0) + 1;
+          if (job.failed.length < 50) job.failed.push({ title, error: e.message });
+        }
+        job.productsDone++;
+      }
+      job.status = 'done';
+    } catch (e) {
+      job.status = 'error';
+      job.error = e.message;
+    }
+    job.finishedAt = new Date().toISOString();
+    console.log(`backfill-alt-text: ${job.status} — ${job.updated}/${job.imagesToUpdate} photos updated, ${job.failedCount || 0} failed, ${job.videosNeedingAlt} videos still need alt text`);
+  })();
 });
 
 // ── Make an existing listing local-only (backfill / fix) ──────────────────────
