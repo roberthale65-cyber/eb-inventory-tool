@@ -15,6 +15,7 @@ const fetch = (url, { timeout, ...opts } = {}) => {
 const FETCH_VIDEO_TIMEOUT_MS = 20 * 60 * 1000;
 const FormData = require('form-data'); // streaming multipart for staged video uploads
 const { CLAUDE_URL, CLAUDE_MODEL, CLAUDE_FAST_MODEL, claudeHeaders, claudeBody, claudeReplyText } = require('./lib/claude');
+const { mediaAlt, needsAlt } = require('./lib/alt-text');
  
 const app = express();
 app.use(cors({
@@ -1864,6 +1865,57 @@ app.post('/backfill-item-numbers', async (req, res) => {
   }
 });
 
+// POST /backfill-alt-text — fills in alt text on every non-archived product's photos and videos,
+// from the product title (see lib/alt-text.js). Only blank alt text or a bare file name
+// ("IMG_0609.MOV") is replaced; alt text someone wrote by hand is left alone.
+// Body: { dryRun: true } (default) reports what would change; { dryRun: false } writes.
+// Idempotent — safe to run again, e.g. after a batch of new listings.
+app.post('/backfill-alt-text', async (req, res) => {
+  if (!shopifyAccessToken) return res.status(401).json({ error: 'Shopify is not connected on the server yet — open /auth once to connect.' });
+  const dryRun = (req.body || {}).dryRun !== false;
+  const out = { dryRun, products: 0, media: 0, toUpdate: 0, updated: 0, alreadyHasAlt: 0, notReady: 0, failed: [], sample: [] };
+  const pending = [];
+  const flush = async () => {
+    const batch = pending.splice(0, pending.length);
+    if (!batch.length || dryRun) return;
+    const r = await shopifyGraphql(`mutation($files:[FileUpdateInput!]!){ fileUpdate(files:$files){ files { id } userErrors { field message } } }`, { files: batch.map(b => ({ id: b.id, alt: b.alt })) });
+    const errs = (r && r.errors) || (r && r.data && r.data.fileUpdate && r.data.fileUpdate.userErrors) || [];
+    if (errs.length) out.failed.push({ products: [...new Set(batch.map(b => b.product))], error: errs.map(e => e.message).join(', ') });
+    else out.updated += batch.length;
+    await new Promise(r => setTimeout(r, 500)); // stay well under Shopify's rate limit
+  };
+  try {
+    let cursor = null;
+    do {
+      const d = await shopifyGraphql(`query($after:String){products(first:10,after:$after,query:"-status:archived"){nodes{title media(first:60){nodes{id alt mediaContentType status}}} pageInfo{hasNextPage endCursor}}}`, { after: cursor });
+      const conn = d && d.data && d.data.products;
+      if (!conn) throw new Error('Shopify product query failed: ' + JSON.stringify((d && d.errors) || d));
+      for (const p of conn.nodes) {
+        out.products++;
+        let imageIndex = 0;
+        for (const m of p.media.nodes) {
+          out.media++;
+          const kind = m.mediaContentType;
+          const alt = mediaAlt(p.title, kind, kind === 'IMAGE' ? imageIndex : 0);
+          if (kind === 'IMAGE') imageIndex++;
+          if (!needsAlt(m.alt)) { out.alreadyHasAlt++; continue; }
+          if (m.status !== 'READY') { out.notReady++; continue; }
+          if (!alt) continue;
+          out.toUpdate++;
+          if (out.sample.length < 6) out.sample.push({ before: m.alt || '', after: alt });
+          pending.push({ id: m.id, alt, product: p.title });
+          if (pending.length >= 25) await flush();
+        }
+      }
+      cursor = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
+    } while (cursor);
+    await flush();
+    res.json(out);
+  } catch (e) {
+    res.status(500).json({ ...out, error: e.message });
+  }
+});
+
 // ── Make an existing listing local-only (backfill / fix) ──────────────────────
 // POST { sku }. Converts a live product to local-only, the same as publishing it fresh:
 // LOCAL delivery profile, requires_shipping back ON (so checkout offers pickup / local
@@ -2205,7 +2257,7 @@ async function createProduct(req, res) {
       // Local-only pieces start as drafts and go live only once they're in the LOCAL profile:
       // created live, a publish cut off before that step left them shipping nationwide (#1002).
       ...(localOnly ? { status: 'draft' } : {}),
-      images: (images || []).map((img, i) => ({ attachment: img.data, filename: img.filename, position: i + 1 }))
+      images: (images || []).map((img, i) => ({ attachment: img.data, filename: img.filename, position: i + 1, alt: mediaAlt(title, 'IMAGE', i) }))
     }
   };
   if (meta_description) productPayload.product.metafields_global_description_tag = meta_description;
@@ -2575,13 +2627,19 @@ app.post('/shopify-add-video', async (req, res) => {
 
     // 5. Attach the confirmed GCS resource to the Shopify product
     const gidProductId = String(productId).startsWith('gid://') ? String(productId) : `gid://shopify/Product/${productId}`;
+    // Alt text from the product title, not the phone's file name ("IMG_0609.MOV").
+    let videoAlt = '';
+    try {
+      const pt = await shopifyGraphql(`query($id:ID!){ product(id:$id){ title } }`, { id: gidProductId });
+      videoAlt = mediaAlt(pt?.data?.product?.title, 'VIDEO');
+    } catch (e) { console.warn('shopify-add-video: title lookup for alt text failed:', e.message); }
     const mediaMutation = `mutation productCreateMedia($media:[CreateMediaInput!]!,$productId:ID!){productCreateMedia(media:$media,productId:$productId){media{id alt mediaContentType status}mediaUserErrors{field message}}}`;
     const mediaRes = await fetch(`https://${SHOPIFY_STORE}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`, {
       method: 'POST',
       headers: { 'X-Shopify-Access-Token': shopifyAccessToken, 'Content-Type': 'application/json' },
       body: JSON.stringify({ query: mediaMutation, variables: {
         productId: gidProductId,
-        media: [{ originalSource: target.resourceUrl, alt: name, mediaContentType: 'VIDEO' }]
+        media: [{ originalSource: target.resourceUrl, alt: videoAlt, mediaContentType: 'VIDEO' }]
       }})
     });
     const mediaData = await mediaRes.json();
