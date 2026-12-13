@@ -3354,10 +3354,14 @@ function mktHistory(records) {
   for (const r of records) {
     const f = r.fields || {}, sku = String(f['EB Number'] || '').trim();
     if (!sku) continue;
-    const h = ((out[sku] = out[sku] || {})[mktChannel(f)] = (out[sku] || {})[mktChannel(f)] || { open: null, last: 0, posts: [] });
+    const h = ((out[sku] = out[sku] || {})[mktChannel(f)] = (out[sku] || {})[mktChannel(f)] || { open: null, last: 0, posts: [], lastStatus: '' });
     if (f['Status'] === 'Draft' || f['Status'] === 'Approved') h.open = r;
     else {
-      h.last = Math.max(h.last, Date.parse(f['Status changed'] || f['Drafted'] || '') || 0);
+      const at = Date.parse(f['Status changed'] || f['Drafted'] || '') || 0;
+      // lastStatus: how the newest closed row ended (Posted or Skipped). A piece Patti skipped last
+      // time is never auto-approved (see mktPinAutoOk).
+      if (at >= h.last) h.lastStatus = f['Status'] || '';
+      h.last = Math.max(h.last, at);
       if (f['Status'] === 'Posted') h.posts.push(f);
     }
   }
@@ -3619,7 +3623,7 @@ ${ctx.opener ? mktOpeningLines('Pinterest', ctx.opener, ctx.recent) : ''}
 Write ONE Pinterest pin for this product.
 - title: under 100 characters, Title Case, starting with the search phrase a shopper would type (e.g. "Fall Door Wreath", "Farmhouse Dining Table Centerpiece"), then the standout detail.
 - description: 2–3 sentences, under 500 characters. Sentence 1 says what it is and where it goes. Weave in 2–3 search phrases naturally. Include the light "handmade by Patti" touch. End with a soft call to action such as "Shop this one-of-a-kind piece."
-- board: EXACTLY one of: ${PIN_BOARDS.join(' | ')}
+- board: EXACTLY one of: ${PIN_BOARDS.join(' | ')}${ctx.boards && ctx.boards.length ? `\n  This piece was pinned before to: ${ctx.boards.join(', ')}. Pick a different board from the list when another one genuinely fits the piece; keep the same board only if nothing else fits.` : ''}${ctx.titles && ctx.titles.length ? `\n- The title must be new: earlier pins of this piece were titled ${ctx.titles.map(t => '"' + t + '"').join(', ')}. Use a different search phrase first (another way a shopper would search for it) and a different standout detail.` : ''}
 - alt_text: one plain sentence describing what the photo shows, for screen readers.
 ${img ? 'The product photo is attached — use what you can see.' : ''}
 
@@ -3691,7 +3695,31 @@ Return ONLY valid JSON, no code fences: {"instagram": "...", "facebook": "..."}`
   };
 }
 
-// Draft posts. Nothing is posted; rows land as Draft. `count` is the number of pieces.
+// Pinterest reposts that skip Patti's review (asked for 2026-12-13). Pinterest posts 3 times a
+// day, so the queue emptied faster than Patti could approve it. A Pinterest draft is approved
+// automatically, and booked into the next free slot, only when it is a fresh pin of something
+// she has already approved there: the piece was pinned before, its newest Pinterest row ended
+// Posted (not Skipped), the photo differs from its last pin and from any pin in the past 60 days,
+// and the title differs from every earlier pin of it. Anything else stays a Draft for her.
+// New pieces, Instagram and Facebook always wait for her, and so do pieces she picks by hand.
+// She can still skip an auto-approved pin any time before its slot. PIN_AUTO_APPROVE=off on
+// Render turns this off without a code change.
+const MKT_PIN_AUTO_APPROVE = !/^(off|false|0|no)$/i.test(String(process.env.PIN_AUTO_APPROVE || '').trim());
+const MKT_PIN_FRESH_IMAGE_MS = 60 * MKT_DAY_MS;
+const mktTitleKey = t => String(t || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+// Why a drafted pin can't be auto-approved, or '' when it can.
+function mktPinAutoBlock(hPin, pin, imgUrl, nowMs = Date.now()) {
+  if (!hPin || !hPin.posts.length) return 'never pinned before';
+  if (hPin.lastStatus !== 'Posted') return 'skipped last time';
+  if (!pin.title || !pin.description) return 'empty title or description';
+  const recent = hPin.posts.filter((f, i) => i === 0 || nowMs - (Date.parse(f['Status changed'] || '') || 0) < MKT_PIN_FRESH_IMAGE_MS);
+  if (recent.some(f => mktImageKey(f['Image URL']) === mktImageKey(imgUrl))) return 'same photo as a recent pin';
+  if (hPin.posts.some(f => mktTitleKey(f['Pin Title']) === mktTitleKey(pin.title))) return 'same title as an earlier pin';
+  return '';
+}
+
+// Draft posts. Nothing is posted; rows land as Draft (except auto-approved Pinterest reposts,
+// above). `count` is the number of pieces.
 //   mode 'auto'     — the button and the weekly run: never-posted pieces first (in-season ones
 //                     ahead), then reposts of in-season pieces whose last post is oldest.
 //   theme           — only pieces tagged for that theme, never-posted first, then oldest post.
@@ -3742,6 +3770,8 @@ async function mktDraftBatch(count, opts = {}) {
   eligible = eligible.filter(c => c.channels.length);
   const pool = eligible.slice(0, count);
   const created = [], failed = [];
+  const autoPins = MKT_PIN_AUTO_APPROVE && opts.autoApprovePins !== false && !(Array.isArray(opts.skus) && opts.skus.length);
+  const booked = queue.slice(); // slots taken so far, including pins auto-approved in this run
   const deal = mktOpenerDeck(), recent = mktRecentOpenings(queue);
   const noteOpening = (ch, text) => { recent[ch].unshift(mktOpening(text)); recent[ch].length = Math.min(recent[ch].length, 12); };
   for (const c of pool) {
@@ -3763,12 +3793,29 @@ async function mktDraftBatch(count, opts = {}) {
       if (inv) base['Inventory'] = [inv.id];
       const type = ch => ((h(c.sku, ch) || {}).posts || []).length ? 'Repost' : 'New';
       if (c.channels.includes('Pinterest')) {
-        const pinCtx = { theme, recent: recent.Pinterest, previous: ((h(c.sku, 'Pinterest') || {}).posts || []).slice(0, 2).map(f => (f['Pin Title'] || '') + ' — ' + (f['Description'] || '')) };
+        const hPin = h(c.sku, 'Pinterest'), pastPins = (hPin || {}).posts || [];
+        const pinCtx = {
+          theme, recent: recent.Pinterest,
+          previous: pastPins.slice(0, 2).map(f => (f['Pin Title'] || '') + ' — ' + (f['Description'] || '')),
+          boards: [...new Set(pastPins.slice(0, 3).map(f => f['Board']).filter(Boolean))],
+          titles: pastPins.slice(0, 6).map(f => f['Pin Title']).filter(Boolean)
+        };
+        const usedTitle = t => pastPins.some(f => mktTitleKey(f['Pin Title']) === mktTitleKey(t));
         let pin = await mktDraftPin(c.p, img, { ...pinCtx, opener: deal('Pinterest') });
-        // One redraft, with a different style, when the model still fell back on a used opening.
-        if (mktBadOpening('Pinterest', pin.description, recent.Pinterest)) pin = await mktDraftPin(c.p, img, { ...pinCtx, opener: deal('Pinterest') });
+        // One redraft, with a different style, when the model still fell back on a used opening
+        // or repeated an earlier title of this piece.
+        if (mktBadOpening('Pinterest', pin.description, recent.Pinterest) || usedTitle(pin.title)) pin = await mktDraftPin(c.p, img, { ...pinCtx, opener: deal('Pinterest') });
         noteOpening('Pinterest', pin.description);
-        created.push({ fields: { ...base, 'Channel': 'Pinterest', 'Post type': type('Pinterest'), 'Pin Title': pin.title, 'Description': pin.description, 'Board': pin.board, 'Alt Text': pin.alt_text } });
+        const row = { ...base, 'Channel': 'Pinterest', 'Post type': type('Pinterest'), 'Pin Title': pin.title, 'Description': pin.description, 'Board': pin.board, 'Alt Text': pin.alt_text };
+        if (autoPins && !mktPinAutoBlock(hPin, pin, img.url, nowMs)) {
+          // Auto-approved pins post the photo: a video would wait on the video maker first.
+          row['Media'] = 'Photo'; delete row['Video URL'];
+          const slot = mktNextSlot('Pinterest', booked, new Date());
+          row['Status'] = 'Approved'; row['Scheduled for'] = slot.toISOString();
+          row['Notes'] = 'Auto-approved Pinterest repost: a new photo and new wording of a piece already pinned. Skip it before its slot to stop it.';
+          booked.push({ fields: { 'Channel': 'Pinterest', 'Status': 'Approved', 'Scheduled for': row['Scheduled for'] } });
+        }
+        created.push({ fields: row });
       }
       if (c.channels.includes('Instagram') || c.channels.includes('Facebook')) {
         const socialCtx = { theme, recent, previous: { Instagram: prev('Instagram'), Facebook: prev('Facebook') } };
@@ -3789,24 +3836,63 @@ async function mktDraftBatch(count, opts = {}) {
   mktCacheUpsert(records);
   if (records.some(r => cutWanted(r.fields || {}))) cutKick('new video drafts');
   records.filter(r => cutWanted(r.fields || {})).forEach(r => cutForRow(r.fields)); // ready by review time
-  return { records, failed, remaining: eligible.length - pool.length };
+  // Auto-approved pins get their logo now, as approving by hand does; the 5-minute tick posts them.
+  const autoApproved = records.filter(r => (r.fields || {})['Status'] === 'Approved');
+  autoApproved.forEach(r => mktBrandRow(r.fields).catch(() => {}));
+  return { records, failed, remaining: eligible.length - pool.length, autoApproved: autoApproved.length };
 }
 
-// Weekly drafts without anyone tapping a button. Render's free tier sleeps, so instead of a
-// timer this rides on the app's daily open: the queue read kicks off a background batch when
-// nothing was drafted in the last 7 days and fewer than 5 drafts are waiting. The same pass
-// re-points pins for pieces that sold through a path that didn't call mktHandleSold.
+// Drafts without anyone tapping a button. This runs on every queue read (the app's open) and on
+// the 5-minute posting tick: a background batch when nothing was drafted in the last 7 days and
+// fewer than 5 drafts are waiting, or a runway top-up (below) when a channel is running low. The
+// same pass re-points pins for pieces that sold through a path that didn't call mktHandleSold.
 const MKT_AUTO_EVERY_MS = 7 * 24 * 60 * 60 * 1000;
 const MKT_AUTO_BATCH = 5;
 let mktAutoBusy = false, mktSweepAt = 0;
-function mktMaybeAutoRun(records) {
-  if (PINTEREST_APP_SECRET || PINTEREST_ACCESS_TOKEN || META_APP_SECRET) Promise.all([pinLoadAuth(), metaLoadAuth()]).then(() => mktPostPending(records, { skipErrored: true })).catch(e => console.warn('marketing: posting approved posts failed —', e.message));
+
+// Runway (2026-12-13): the weekly batch alone let Pinterest run dry, because it posts 3 a day and
+// a batch gives it 1 pin per piece. So drafting also starts when a channel has fewer than
+// MKT_RUNWAY_LOW_DAYS of approved posts booked ahead. Pinterest then gets its own batch, sized to
+// book it MKT_RUNWAY_TARGET_DAYS ahead; Instagram and Facebook get an ordinary batch for the low
+// ones. A channel with MKT_DRAFT_BACKLOG drafts already waiting gets nothing more (Patti is
+// behind, so more drafts would only pile up), and top-ups are at least MKT_TOPUP_GAP_MS apart.
+const MKT_RUNWAY_LOW_DAYS = 4;
+const MKT_RUNWAY_TARGET_DAYS = 7;
+const MKT_DRAFT_BACKLOG = 10;
+const MKT_TOPUP_GAP_MS = 12 * 60 * 60 * 1000;
+const MKT_PIN_TOPUP_MAX = 10;
+let mktTopUpAt = 0;
+// Per channel: approved posts still to go out (stuck ones with a Post error don't count), the
+// channel's posts per day today, the days that covers, and drafts waiting for Patti.
+function mktRunway(records, now = new Date()) {
+  const out = {};
+  for (const ch of MKT_CHANNELS) {
+    const rows = records.map(r => r.fields || {}).filter(f => mktChannel(f) === ch);
+    const booked = rows.filter(f => f['Status'] === 'Approved' && !f['Post error']).length;
+    const perDay = mktSlotsPerDay(ch, mktLocalDay(now));
+    out[ch] = { booked, perDay, days: Math.round(booked / perDay * 10) / 10, drafts: rows.filter(f => f['Status'] === 'Draft').length };
+  }
+  return out;
+}
+// Which channels need a top-up now, and how many Pinterest pieces to draft.
+function mktTopUpPlan(records, now = new Date()) {
+  const run = mktRunway(records, now);
+  const low = MKT_CHANNELS.filter(ch => run[ch].days < MKT_RUNWAY_LOW_DAYS && run[ch].drafts < MKT_DRAFT_BACKLOG);
+  const p = run.Pinterest;
+  const pinCount = low.includes('Pinterest') ? Math.max(1, Math.min(MKT_PIN_TOPUP_MAX, Math.ceil(MKT_RUNWAY_TARGET_DAYS * p.perDay) - p.booked - p.drafts)) : 0;
+  return { run, low, pinCount, social: low.filter(ch => ch !== 'Pinterest') };
+}
+
+function mktMaybeAutoRun(records, { post = true } = {}) {
+  if (post && (PINTEREST_APP_SECRET || PINTEREST_ACCESS_TOKEN || META_APP_SECRET)) Promise.all([pinLoadAuth(), metaLoadAuth()]).then(() => mktPostPending(records, { skipErrored: true })).catch(e => console.warn('marketing: posting approved posts failed —', e.message));
   if (mktAutoBusy || !shopifyAccessToken || !ANTHROPIC_API_KEY) return;
   const lastDrafted = Math.max(0, ...records.map(r => Date.parse((r.fields || {})['Drafted'] || '') || 0));
   const waiting = new Set(records.filter(r => (r.fields || {})['Status'] === 'Draft').map(r => r.fields['EB Number'])).size;
   const draftDue = Date.now() - lastDrafted > MKT_AUTO_EVERY_MS && waiting < MKT_AUTO_BATCH;
+  const plan = mktTopUpPlan(records);
+  const topUpDue = !draftDue && plan.low.length > 0 && Date.now() - mktTopUpAt > MKT_TOPUP_GAP_MS;
   const sweepDue = Date.now() - mktSweepAt > 24 * 60 * 60 * 1000;
-  if (!draftDue && !sweepDue) return;
+  if (!draftDue && !topUpDue && !sweepDue) return;
   mktAutoBusy = true;
   (async () => {
     if (sweepDue) {
@@ -3816,7 +3902,19 @@ function mktMaybeAutoRun(records) {
     }
     if (draftDue) {
       const out = await mktDraftBatch(MKT_AUTO_BATCH);
-      console.log(`marketing: weekly auto-draft created ${out.records.length} draft(s)` + (out.failed.length ? `, ${out.failed.length} failed` : ''));
+      console.log(`marketing: weekly auto-draft created ${out.records.length} draft(s)` + (out.autoApproved ? ` (${out.autoApproved} Pinterest auto-approved)` : '') + (out.failed.length ? `, ${out.failed.length} failed` : ''));
+    }
+    if (topUpDue) {
+      mktTopUpAt = Date.now();
+      const runway = plan.low.map(ch => `${ch} ${plan.run[ch].days} days`).join(', ');
+      if (plan.social.length) {
+        const out = await mktDraftBatch(MKT_AUTO_BATCH, { channels: plan.social });
+        console.log(`marketing: low runway (${runway}): ${out.records.length} ${plan.social.join('/')} draft(s)` + (out.failed.length ? `, ${out.failed.length} failed` : ''));
+      }
+      if (plan.pinCount) {
+        const out = await mktDraftBatch(plan.pinCount, { channels: ['Pinterest'] });
+        console.log(`marketing: low runway (${runway}): ${out.records.length} Pinterest pin(s), ${out.autoApproved} auto-approved` + (out.failed.length ? `, ${out.failed.length} failed` : ''));
+      }
     }
   })().catch(e => console.warn('marketing: auto run failed —', e.message)).finally(() => { mktAutoBusy = false; });
 }
@@ -3836,7 +3934,7 @@ app.get('/marketing/queue', async (req, res) => {
   try {
     const records = await mktRecords({ force: req.query.refresh === '1' });
     mktMaybeAutoRun(records);
-    res.json({ records, autoDrafting: mktAutoBusy });
+    res.json({ records, autoDrafting: mktAutoBusy, runway: mktRunway(records), pinAutoApprove: MKT_PIN_AUTO_APPROVE });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -5054,7 +5152,7 @@ function mktNextSlot(channel, records, now = new Date()) {
 const mktIsDue = f => !f['Scheduled for'] || Date.parse(f['Scheduled for']) <= Date.now();
 // Posts whose slot has arrived go out on a 5-minute tick. It reads only the in-memory queue
 // (every write goes through this server), so it costs no Airtable calls.
-setInterval(() => { for (const id of [...mktPostedUnsaved.keys()]) mktSavePosted(id); if (mktCache.records) mktPostPending(mktCache.records, { skipErrored: true }).catch(e => console.warn('marketing: scheduled posting failed —', e.message)); }, 5 * 60 * 1000);
+setInterval(() => { for (const id of [...mktPostedUnsaved.keys()]) mktSavePosted(id); if (mktCache.records) { mktPostPending(mktCache.records, { skipErrored: true }).catch(e => console.warn('marketing: scheduled posting failed —', e.message)); mktMaybeAutoRun(mktCache.records, { post: false }); } }, 5 * 60 * 1000);
 
 let mktPendingBusy = false;
 async function mktPostPending(records, { skipErrored = false } = {}) {
