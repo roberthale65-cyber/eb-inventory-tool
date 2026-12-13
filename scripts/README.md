@@ -4,6 +4,11 @@ One-off maintenance scripts. Not part of the running server (`server.js`).
 
 ## backfill-ship-weight.js
 
+> **Retired 2026-12-13 — don't run it.** Shopify now holds the real packed weight so Pirate Ship
+> imports a usable label weight; this script would put the tier keys back. Checkout prices come from
+> the "EB — Tier N box" delivery profiles, which ignore weight. Use `POST /backfill-packed-weight` on
+> the server instead (see `lib/packed-weight.js`).
+
 Retroactively sets every live Shopify variant's **weight** to the synthetic
 shipping-tier key stored in Airtable's **"Shopify Ship Weight (lb)"** formula
 (`fldQvj1c5tZBVDRAe` → always one of **5 / 15 / 28 / 45 lb**). That value drives
