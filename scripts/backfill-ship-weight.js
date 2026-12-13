@@ -2,6 +2,9 @@
 /**
  * backfill-ship-weight.js — one-off, PR-documented migration.
  *
+ * RETIRED 2026-12-13 — DON'T RUN. Shopify now holds the real packed weight (see lib/packed-weight.js
+ * and POST /backfill-packed-weight); running this would put the tier keys back and break Pirate Ship.
+ *
  * Retroactively sets every live Shopify variant's WEIGHT to the synthetic
  * shipping-tier key stored in Airtable's "Shopify Ship Weight (lb)" formula
  * (field fldQvj1c5tZBVDRAe → always one of 5 / 15 / 28 / 45 lb). That value is

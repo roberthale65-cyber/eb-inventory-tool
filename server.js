@@ -16,6 +16,7 @@ const FETCH_VIDEO_TIMEOUT_MS = 20 * 60 * 1000;
 const FormData = require('form-data'); // streaming multipart for staged video uploads
 const { CLAUDE_URL, CLAUDE_MODEL, CLAUDE_FAST_MODEL, claudeHeaders, claudeBody, claudeReplyText } = require('./lib/claude');
 const { mediaAlt, needsAlt } = require('./lib/alt-text');
+const { packedWeightLb } = require('./lib/packed-weight');
  
 const app = express();
 app.use(cors({
@@ -622,6 +623,22 @@ async function assignShippingProfile(sku, variantGid, shipWeightLb, localOnly) {
     return true;
   } catch (e) {
     console.warn(`ship profile assign error for ${sku} (non-fatal):`, e.message);
+    return false;
+  }
+}
+
+// Write a variant's weight (lb). Used to replace the tier key with the real packed weight once the
+// variant is safely in a tier profile (see lib/packed-weight.js). Returns true on success.
+async function setVariantWeightLb(productGid, variantGid, lb, sku) {
+  try {
+    const d = await shopifyGraphql(`mutation($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
+  productVariantsBulkUpdate(productId: $productId, variants: $variants) { userErrors { field message } }
+}`, { productId: productGid, variants: [{ id: variantGid, inventoryItem: { measurement: { weight: { value: lb, unit: 'POUNDS' } } } }] });
+    const errs = (d?.errors || []).concat(d?.data?.productVariantsBulkUpdate?.userErrors || []);
+    if (errs.length) { console.warn(`packed weight: ${sku} not set (${errs.map(e => e.message).join(', ')}) — tier weight kept`); return false; }
+    return true;
+  } catch (e) {
+    console.warn(`packed weight: ${sku} not set (${e.message}) — tier weight kept`);
     return false;
   }
 }
@@ -1865,6 +1882,111 @@ app.post('/backfill-item-numbers', async (req, res) => {
   }
 });
 
+// /backfill-packed-weight — puts the real packed weight (lib/packed-weight.js) on every
+// non-archived listing so Pirate Ship imports a usable weight. Same safeguard as publish:
+//   • A variant in a tier or Local only profile gets the real weight (those ignore weight).
+//   • A variant on General is first moved to its tier profile, as publish would have done. If it
+//     can't be (no tier, no profile row, Shopify refused) it's left exactly as it is, because
+//     General prices by weight and the tier key keeps checkout charging the right amount.
+//   • No Item weight (oz) in Airtable → left on the tier key and listed.
+// Touches only the variant's weight and delivery profile. Idempotent — safe to run again.
+//   POST { dryRun: true } (default) — what it would do, writes nothing
+//   POST { dryRun: false } — starts the job; answers at once with 202
+//   GET — the job's progress and result
+let packedWeightJob = null;
+
+async function planPackedWeight() {
+  await invEnsure();
+  const bySku = new Map();
+  for (const r of invRecords()) {
+    const eb = String((r.fields || {})['EB Number'] || '').trim();
+    if (eb) bySku.set(eb, bySku.has(eb) ? null : r.fields); // null = duplicate EB number, never guessed
+  }
+  const tierProfileIds = new Set(Object.values(await getShippingProfileMap()));
+  const plan = { checked: 0, rows: [] };
+  let cursor = null;
+  do {
+    const d = await shopifyGraphql(`query($after:String){products(first:50,after:$after,query:"-status:archived"){nodes{id title variants(first:5){nodes{id sku deliveryProfile{id name} inventoryItem{measurement{weight{value unit}}}}}} pageInfo{hasNextPage endCursor}}}`, { after: cursor });
+    const conn = d && d.data && d.data.products;
+    if (!conn) throw new Error('Shopify product query failed: ' + JSON.stringify((d && d.errors) || d));
+    for (const p of conn.nodes) for (const v of p.variants.nodes) {
+      const sku = String(v.sku || '').trim();
+      if (!/^EB-/i.test(sku)) continue;
+      plan.checked++;
+      const row = { sku, productId: p.id, variantId: v.id, profile: (v.deliveryProfile && v.deliveryProfile.name) || '' };
+      const w = v.inventoryItem && v.inventoryItem.measurement && v.inventoryItem.measurement.weight;
+      const toLb = { POUNDS: 1, OUNCES: 1 / 16, KILOGRAMS: 2.20462, GRAMS: 0.00220462 };
+      row.currentLb = w && w.value != null ? Math.round(w.value * (toLb[w.unit] || 1) * 100) / 100 : null;
+      const f = bySku.get(sku);
+      if (f === undefined) { row.action = 'not-in-airtable'; plan.rows.push(row); continue; }
+      if (f === null) { row.action = 'duplicate-in-airtable'; plan.rows.push(row); continue; }
+      row.inTierProfile = !!(v.deliveryProfile && tierProfileIds.has(v.deliveryProfile.id));
+      row.shipWeight = f['Shopify Ship Weight (lb)'];
+      row.localOnly = isLocalOnlyRecord(f);
+      row.newLb = packedWeightLb(f['Item weight (oz)'], f['Normal Shipping']);
+      if (!row.inTierProfile && !row.localOnly && !SHIP_LB_TO_TIER[Number(row.shipWeight)]) row.action = 'stays-on-general';
+      else if (row.newLb == null) row.action = row.inTierProfile ? 'no-item-weight' : 'move-to-tier-only';
+      else if (row.inTierProfile && row.currentLb === row.newLb) row.action = 'already-done';
+      else row.action = row.inTierProfile ? 'set-weight' : 'move-to-tier-and-set-weight';
+      plan.rows.push(row);
+    }
+    cursor = conn.pageInfo.hasNextPage ? conn.pageInfo.endCursor : null;
+  } while (cursor);
+  return plan;
+}
+
+function summarisePackedWeight(rows) {
+  const counts = {};
+  for (const r of rows) counts[r.action] = (counts[r.action] || 0) + 1;
+  const list = a => rows.filter(r => r.action === a).map(r => r.sku);
+  return { counts, staysOnGeneral: list('stays-on-general'), noItemWeight: list('no-item-weight').concat(list('move-to-tier-only')),
+    notInAirtable: list('not-in-airtable'), duplicateInAirtable: list('duplicate-in-airtable'),
+    sample: rows.filter(r => r.action === 'set-weight' || r.action === 'move-to-tier-and-set-weight').slice(0, 8)
+      .map(r => ({ sku: r.sku, from: r.currentLb, to: r.newLb, profile: r.profile })) };
+}
+
+app.get('/backfill-packed-weight', (req, res) => {
+  if (!packedWeightJob) return res.json({ status: 'never run — POST { dryRun: true } to preview' });
+  res.json(packedWeightJob);
+});
+
+app.post('/backfill-packed-weight', async (req, res) => {
+  if (!shopifyAccessToken) return res.status(401).json({ error: 'Shopify is not connected on the server yet — open /auth once to connect.' });
+  const dryRun = (req.body || {}).dryRun !== false;
+  if (!dryRun && packedWeightJob && packedWeightJob.status === 'running') return res.status(409).json({ error: 'A run is already going — GET /backfill-packed-weight for progress.', job: packedWeightJob });
+  if (dryRun) {
+    try { const plan = await planPackedWeight(); return res.json({ dryRun: true, checked: plan.checked, ...summarisePackedWeight(plan.rows) }); }
+    catch (e) { return res.status(500).json({ error: e.message }); }
+  }
+  packedWeightJob = { status: 'running', startedAt: new Date().toISOString(), checked: null, toDo: null, done: 0, movedToTier: 0, weightsSet: 0, couldNotMove: [], failed: [] };
+  const job = packedWeightJob;
+  res.status(202).json({ started: true, check: 'GET /backfill-packed-weight', job });
+  (async () => {
+    try {
+      const plan = await planPackedWeight();
+      const work = plan.rows.filter(r => ['set-weight', 'move-to-tier-and-set-weight', 'move-to-tier-only'].includes(r.action));
+      job.checked = plan.checked;
+      job.toDo = work.length;
+      for (const r of work) {
+        if (!r.inTierProfile) {
+          if (await assignShippingProfile(r.sku, r.variantId, r.shipWeight, r.localOnly)) job.movedToTier++;
+          else { job.couldNotMove.push(r.sku); job.done++; continue; } // still on General: weight untouched
+        }
+        if (r.newLb != null) {
+          if (await setVariantWeightLb(r.productId, r.variantId, r.newLb, r.sku)) job.weightsSet++;
+          else job.failed.push(r.sku);
+        }
+        job.done++;
+        await new Promise(ok => setTimeout(ok, 250)); // stay well under Shopify's rate limit
+      }
+      const after = await planPackedWeight();
+      job.after = summarisePackedWeight(after.rows).counts;
+      job.status = 'done';
+    } catch (e) { job.status = 'failed'; job.error = e.message; }
+    job.finishedAt = new Date().toISOString();
+  })();
+});
+
 // /backfill-alt-text — fills in alt text on every non-archived product's photos from the product
 // title (see lib/alt-text.js). Only blank alt text or a bare file name ("IMG_0609.MOV") is
 // replaced; alt text someone wrote by hand is left alone. Idempotent — safe to run again.
@@ -2260,7 +2382,7 @@ app.post('/create-product', async (req, res) => {
 });
 async function createProduct(req, res) {
   if (!shopifyAccessToken) return res.status(401).json({ error: 'Not authorized. Visit ' + SERVER_URL + '/auth to complete Shopify OAuth first.' });
-  const { title, body_html, sku, price, tags, product_type, collections, ship_weight_lb, dimensions, meta_description, requires_shipping, local_only, images, quantity, product_category, colors, pattern, plant_name, locations, arrangement, plant_container_type, stem_length, decoration_material, planter_material, celebration_type, lighting_options, shape, care_instructions, indoor_outdoor, suggested_display } = req.body;
+  const { title, body_html, sku, price, tags, product_type, collections, ship_weight_lb, item_weight_oz, normal_shipping, dimensions, meta_description, requires_shipping, local_only, images, quantity, product_category, colors, pattern, plant_name, locations, arrangement, plant_container_type, stem_length, decoration_material, planter_material, celebration_type, lighting_options, shape, care_instructions, indoor_outdoor, suggested_display } = req.body;
   if (!title || !sku) return res.status(400).json({ error: 'title and sku are required' });
   // Older clients (listing.html) signal local-only with requires_shipping:false.
   const localOnly = local_only === true || requires_shipping === false;
@@ -2398,6 +2520,16 @@ async function createProduct(req, res) {
     // additively (rates from different profiles SUM at checkout). Non-fatal + idempotent;
     // local-only pieces go to the no-rates LOCAL profile (pickup / local delivery only).
     const profileOk = await assignShippingProfile(sku, `gid://shopify/ProductVariant/${variantRestId}`, ship_weight_lb, localOnly);
+    // The variant was created with the tier key as its weight. Swap in the real packed weight
+    // (what Pirate Ship imports for the label) ONLY once it's in a tier or Local only profile:
+    // those ignore weight. If the assignment failed it's on General, which still prices by
+    // weight, so it keeps the tier key and checkout charges the right amount.
+    let packedWeight = null;
+    if (profileOk) {
+      const lb = packedWeightLb(item_weight_oz, normal_shipping);
+      if (lb == null) console.warn(`packed weight: ${sku} has no Item weight (oz) in Airtable — tier weight kept`);
+      else if (await setVariantWeightLb(`gid://shopify/Product/${productId}`, `gid://shopify/ProductVariant/${variantRestId}`, lb, sku)) packedWeight = lb;
+    }
     // A local-only piece that missed the LOCAL profile would sit on General and quote carrier
     // rates nationwide — pull it back to draft so it can't sell until it's fixed.
     let localOnlyWarning = null;
@@ -2522,7 +2654,7 @@ async function createProduct(req, res) {
     const productUrl = `https://eternalbloomsbypatti.com/products/${data.product.handle}`;
     const heroImageUrl = data.product.images && data.product.images.length > 0 ? data.product.images[0].src : null;
     const metafieldsSet = mf.reduce((acc, m) => { acc[m.key] = JSON.parse(m.value).length; return acc; }, {});
-    res.json({ success: true, product_id: productId, handle: data.product.handle, shopify_url: productUrl, admin_url: `https://admin.shopify.com/store/zdzva0-tj/products/${productId}`, hero_image_url: heroImageUrl, collections_assigned: collectionResults, quantity: qty, category: (categoryGid ? product_category : null), colors_set: colorGids.length, pattern_set: patternGids.length, metafields_set: metafieldsSet, local_only: localOnly, sales_channels: salesChannels, ...(localOnlyWarning ? { warning: localOnlyWarning } : {}) });
+    res.json({ success: true, product_id: productId, handle: data.product.handle, shopify_url: productUrl, admin_url: `https://admin.shopify.com/store/zdzva0-tj/products/${productId}`, hero_image_url: heroImageUrl, collections_assigned: collectionResults, quantity: qty, category: (categoryGid ? product_category : null), colors_set: colorGids.length, pattern_set: patternGids.length, metafields_set: metafieldsSet, local_only: localOnly, sales_channels: salesChannels, packed_weight_lb: packedWeight, ...(localOnlyWarning ? { warning: localOnlyWarning } : {}) });
   } catch(e) { res.status(500).json({ error: e.message }); }
 }
 
