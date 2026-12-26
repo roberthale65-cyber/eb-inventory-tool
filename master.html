@@ -3021,7 +3021,7 @@ function mkChannelHtml(r, grouped){
   };
   const d = f['Description'] || '';
   const fields = ch === 'Pinterest'
-    ? field('Pin title', 'title', f['Pin Title'] || '', MK_TITLE_MAX) + field('Description', 'desc', d, MK_DESC_MAX.Pinterest, true) + field('Board', 'board', f['Board'] || '')
+    ? field('Pin title', 'title', f['Pin Title'] || '', MK_TITLE_MAX) + field('Description', 'desc', d, MK_DESC_MAX.Pinterest, true) + field('Board', 'board', f['Board'] || '') + mkPinImageHtml(r, editable, field)
     : field(ch === 'Instagram' ? 'Caption' : 'Post', 'desc', d, MK_DESC_MAX[ch], true);
   const manual = ch === 'Pinterest'
     ? '<button class="btn btn-primary" onclick="mkPost(\'' + id + '\')">📌 Post on Pinterest</button>'
@@ -3058,7 +3058,7 @@ function mkCount(key, id, max){
 // The text currently in a row's inputs (Patti may have edited it). Only fields the row shows.
 function mkCardFields(id){
   const out = {};
-  for(const [k, field] of [['title','Pin Title'],['desc','Description'],['board','Board']]){
+  for(const [k, field] of [['title','Pin Title'],['desc','Description'],['board','Board'],['pintext','Pin text']]){
     const el = document.getElementById('mk-' + k + '-' + id);
     if(el) out[field] = el.value.trim();
   }
@@ -3102,7 +3102,7 @@ async function mkApproveAllNow(eb){
 }
 // Logo on the posted photo. Auto: the server adds it unless the photo already has it.
 const MK_LOGO_OPTS = [['Auto', 'Auto (add if missing)'], ['Add logo', 'Always add'], ['Already has logo', 'Already has it']];
-const MK_LOGO_RESULT = { added:'logo added', already:'already had the logo', kept:'posted as is', failed:'logo failed' };
+const MK_LOGO_RESULT = { designed:'designed pin (logo in the band)', added:'logo added', already:'already had the logo', kept:'posted as is', failed:'logo failed' };
 const mkBranded = {}; // EB number → { image, status } from the last preview
 async function mkSetLogo(eb, value){
   const rows = mkRecords.filter(r => r.fields['EB Number'] === eb && (r.fields['Status'] === 'Draft' || r.fields['Status'] === 'Approved'));
@@ -3112,10 +3112,44 @@ async function mkSetLogo(eb, value){
     mkRender({ keepText: true }); mkStatusMsg('Logo for ' + escHtml(eb) + ': <b>' + escHtml(MK_LOGO_OPTS.find(o => o[0] === value)[1]) + '</b>. Tap Preview to see it.');
   } catch(e){ mkRender({ keepText: true }); mkStatusMsg('<strong>Couldn\'t save</strong>' + escHtml(e.message), 'rose'); }
 }
-// Asks the server for the branded photo and shows it on the card.
+// Pinterest photo pins post as a designed 2:3 image: the photo on top, the "Pin image text"
+// headline and the logo on a sage band below (made by the server). Videos post as they are.
+const MK_PIN_TEXT_MAX = 30;
+const mkPinPreview = {}; // row id → { image, status }
+function mkPinImageHtml(r, editable, field){
+  const f = r.fields, id = r.id;
+  if(f['Media'] === 'Video' && f['Video URL']) return '';
+  const pv = mkPinPreview[id] || {};
+  return field('Pin image text', 'pintext', f['Pin text'] || '', MK_PIN_TEXT_MAX) +
+    '<div class="mk-logo">' + (editable ? '<button class="btn mk-small" onclick="mkPreviewPin(\'' + id + '\')">Preview pin</button>' : '') +
+    '<span>' + escHtml(pv.status || 'The headline printed on the pin. Leave blank for logo only.') + '</span></div>' +
+    (pv.image ? '<a href="' + escHtml(pv.image) + '" target="_blank"><img src="' + escHtml(pv.image) + '" alt="Pin preview" style="width:140px;border-radius:6px;margin:0 0 8px;display:block"></a>' : '');
+}
+async function mkPreviewPin(id){
+  const rec = mkRecords.find(x => x.id === id); if(!rec) return;
+  const show = d => { mkPinPreview[id] = d; mkRender({ keepText: true }); };
+  const typed = mkCardFields(id);
+  if(typed['Pin text'] !== undefined && typed['Pin text'] !== (rec.fields['Pin text'] || '')){
+    try { await mkSave(id, typed, { render:false }); } catch(e){ return show({ status: 'Couldn\'t save the text: ' + e.message }); }
+  }
+  show({ status: 'Making the pin…' });
+  for(let i = 0; i < 24; i++){
+    if(i && !document.getElementById('screen-marketing').classList.contains('active')){ delete mkPinPreview[id]; return; }
+    try {
+      const r = await fetch(SERVER_URL + '/marketing/brand/' + id);
+      const d = await r.json().catch(()=>({}));
+      if(!r.ok || d.error) throw new Error(d.error || ('HTTP ' + r.status));
+      if(d.status === 'ready') return show({ image: d.image, status: (d.notes || []).join(' ') || 'This is how the pin will look.' });
+    } catch(e){ return show({ status: 'Preview failed: ' + e.message }); }
+    await new Promise(r => setTimeout(r, 5000));
+  }
+  show({ status: 'Still working. Tap Preview pin again in a minute.' });
+}
+// Asks the server for the branded photo and shows it on the card. Pinterest rows have their own
+// pin preview, so this uses an Instagram or Facebook row when the piece has one.
 async function mkPreviewLogo(eb){
   const rows = mkRecords.filter(r => r.fields['EB Number'] === eb && (r.fields['Status'] === 'Draft' || r.fields['Status'] === 'Approved'));
-  const row = rows[0];
+  const row = rows.find(r => mkChannel(r.fields) !== 'Pinterest') || rows[0];
   if(!row) return;
   const show = d => { mkBranded[eb] = d; mkRender({ keepText: true }); };
   show({ status: 'Preparing…' });
