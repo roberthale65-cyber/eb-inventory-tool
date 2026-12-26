@@ -3242,7 +3242,7 @@ const AT_MARKETING_TBL = 'tblUeywr9I8jflj0O';
 // pin description, Instagram caption or Facebook post, and Pin ID / Pin URL hold the live post.
 const MKT_CHANNELS = ['Pinterest', 'Instagram', 'Facebook'];
 const mktChannel = f => (f && f['Channel']) || 'Pinterest';
-const MKT_EDITABLE_FIELDS = ['Pin Title', 'Description', 'Board', 'Alt Text', 'Status', 'Pin URL', 'Notes', 'Scheduled for', 'Logo', 'Video version', 'Music'];
+const MKT_EDITABLE_FIELDS = ['Pin Title', 'Pin text', 'Description', 'Board', 'Alt Text', 'Status', 'Pin URL', 'Notes', 'Scheduled for', 'Logo', 'Video version', 'Music'];
 const MKT_STATUSES = ['Draft', 'Approved', 'Posted', 'Skipped'];
 // Starter boards — the AI must pick one so boards stay few and searchable.
 const PIN_BOARDS = [
@@ -3292,29 +3292,52 @@ function mktEaster(y) { // Gregorian computus
   const h = (19 * a + b - d - g + 15) % 30, i = Math.floor(c / 4), k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451);
   return new Date(Date.UTC(y, Math.floor((h + l - 7 * m + 114) / 31) - 1, ((h + l - 7 * m + 114) % 31) + 1));
 }
-function mktThemeWindows(t, y) {
-  if (t.easter) { const e = mktEaster(y).getTime(); return [{ start: new Date(e + t.easter[0] * MKT_DAY_MS), end: new Date(e + t.easter[1] * MKT_DAY_MS + MKT_DAY_MS - 1) }]; }
+// Pinterest runs ahead of the other channels (2026-12-26). Its users plan 45–90 days before a
+// holiday and a new pin takes weeks to reach search, so a theme starts PIN 30 days earlier there
+// and stops 21 days earlier: Christmas pins run Aug 16 – Nov 27 instead of Sep 15 – Dec 18, and
+// Valentine's pins start in late November. Before this, 74 December pins (mostly Christmas, some
+// on Christmas Day) got 96 views and no saves. The holiday focus never stretches Pinterest past
+// its own window. Instagram and Facebook keep the calendar as written.
+const MKT_CHANNEL_LEAD = { Pinterest: { start: 30, end: 21 } };
+function mktThemeWindows(t, y, ch) {
+  const lead = MKT_CHANNEL_LEAD[ch] || { start: 0, end: 0 };
+  const shift = w => ({ start: new Date(w.start.getTime() - lead.start * MKT_DAY_MS), end: new Date(w.end.getTime() - lead.end * MKT_DAY_MS) });
+  if (t.easter) { const e = mktEaster(y).getTime(); return [{ start: new Date(e + t.easter[0] * MKT_DAY_MS), end: new Date(e + t.easter[1] * MKT_DAY_MS + MKT_DAY_MS - 1) }].map(shift); }
   const at = (yr, [mo, da], endOfDay) => new Date(Date.UTC(yr, mo - 1, da) + (endOfDay ? MKT_DAY_MS - 1 : 0));
-  return t.start[0] > t.end[0]
+  return (t.start[0] > t.end[0]
     ? [{ start: at(y - 1, t.start), end: at(y, t.end, true) }, { start: at(y, t.start), end: at(y + 1, t.end, true) }]
-    : [{ start: at(y, t.start), end: at(y, t.end, true) }];
+    : [{ start: at(y, t.start), end: at(y, t.end, true) }]).map(shift);
+}
+// The theme's window around `now` on a channel, or null when it isn't in season there now.
+function mktThemeActive(t, now, ch) {
+  const y = now.getUTCFullYear();
+  return [...mktThemeWindows(t, y - 1, ch), ...mktThemeWindows(t, y, ch), ...mktThemeWindows(t, y + 1, ch)].find(w => w.start <= now && w.end >= now) || null;
 }
 // The holiday focus in force at `now`, or null. It ends at the close of `until` in Omaha (UTC−6).
-function mktFocus(now = new Date()) {
+// On a channel with a lead (Pinterest) the focus counts only while its theme is in season there.
+function mktFocus(now = new Date(), ch) {
   if (!MKT_FOCUS || !mktTheme(MKT_FOCUS.theme)) return null;
   const end = new Date(Date.parse(MKT_FOCUS.until + 'T00:00:00Z') + MKT_DAY_MS + 6 * 60 * 60 * 1000 - 1);
-  return now <= end ? { theme: MKT_FOCUS.theme, until: MKT_FOCUS.until, end } : null;
+  if (now > end) return null;
+  if (MKT_CHANNEL_LEAD[ch]) {
+    const w = mktThemeActive(mktTheme(MKT_FOCUS.theme), now, ch);
+    if (!w) return null;
+    const until = new Date(Math.min(end.getTime(), w.end.getTime()));
+    return { theme: MKT_FOCUS.theme, until: until.toISOString().slice(0, 10), end: until };
+  }
+  return { theme: MKT_FOCUS.theme, until: MKT_FOCUS.until, end };
 }
-function mktFocusFit(p, now = new Date()) {
-  const f = mktFocus(now);
+function mktFocusFit(p, now = new Date(), ch) {
+  const f = mktFocus(now, ch);
   return !!f && mktTheme(f.theme).tags.test(mktThemeText(p));
 }
 // Themes in season now (soonest-ending first), then those starting within the next 3 weeks.
 // While a holiday focus lasts, its theme is in season through the focus end and listed first.
-function mktCalendar(now = new Date()) {
-  const out = [], focus = mktFocus(now);
+// ch: the channel whose calendar to use (Pinterest runs ahead); none = the shared calendar.
+function mktCalendar(now = new Date(), ch) {
+  const out = [], focus = mktFocus(now, ch);
   for (const t of MKT_THEMES) {
-    const wins = [...mktThemeWindows(t, now.getUTCFullYear()), ...mktThemeWindows(t, now.getUTCFullYear() + 1)];
+    const wins = [...mktThemeWindows(t, now.getUTCFullYear(), ch), ...mktThemeWindows(t, now.getUTCFullYear() + 1, ch)];
     let w = wins.find(w => w.end >= now && w.start - now <= 21 * MKT_DAY_MS);
     const isFocus = !!focus && t.name === focus.theme;
     if (isFocus) w = { start: w && w.start <= now ? w.start : now, end: w && w.end > focus.end ? w.end : focus.end };
@@ -3323,9 +3346,9 @@ function mktCalendar(now = new Date()) {
   return out.sort((a, b) => (b.focus - a.focus) || (b.active - a.active) || a.end.localeCompare(b.end) || a.start.localeCompare(b.start));
 }
 // The angle a piece gets by default: the first in-season theme it matches (the focus theme first).
-function mktAutoTheme(p, now = new Date()) {
+function mktAutoTheme(p, now = new Date(), ch) {
   const t = mktThemeText(p);
-  const hit = mktCalendar(now).find(c => c.active && mktTheme(c.name).tags.test(t));
+  const hit = mktCalendar(now, ch).find(c => c.active && mktTheme(c.name).tags.test(t));
   return hit ? hit.name : '';
 }
 
@@ -3342,7 +3365,7 @@ function mktCooldownMs(ch, p, now = Date.now()) {
   if (ch === 'Pinterest' && p && mktMediaCount(p) < 2) return MKT_COOLDOWN_MS; // nothing new to pin
   const normal = (MKT_COOLDOWN_DAYS[ch] || 30) * MKT_DAY_MS;
   const focusDays = MKT_FOCUS && MKT_FOCUS.cooldownDays && MKT_FOCUS.cooldownDays[ch];
-  if (focusDays && p && mktFocusFit(p, new Date(now))) return Math.min(normal, focusDays * MKT_DAY_MS);
+  if (focusDays && p && mktFocusFit(p, new Date(now), ch)) return Math.min(normal, focusDays * MKT_DAY_MS);
   return normal;
 }
 const mktDue = (h, ch, p, now = Date.now()) => !h || (!h.open && now - h.last >= mktCooldownMs(ch, p, now));
@@ -3534,9 +3557,9 @@ function mktAfterChristmas(now = new Date()) {
   const d = new Date(now.getTime() - 6 * 60 * 60 * 1000);
   return d.getUTCMonth() === 11 && d.getUTCDate() >= 26;
 }
-function mktSeasonScore(p, now) {
+function mktSeasonScore(p, now, ch) {
   const t = mktTagText(p);
-  if (mktAutoTheme(p, now)) return 2;
+  if (mktAutoTheme(p, now, ch)) return 2;
   if (/all[_ ]?season|everyday/.test(t) || !/season_|holiday_/.test(t)) return 1;
   return 0;
 }
@@ -3625,6 +3648,7 @@ Write ONE Pinterest pin for this product.
 - description: 2–3 sentences, under 500 characters. Sentence 1 says what it is and where it goes. Weave in 2–3 search phrases naturally. Include the light "handmade by Patti" touch. End with a soft call to action such as "Shop this one-of-a-kind piece."
 - board: EXACTLY one of: ${PIN_BOARDS.join(' | ')}${ctx.boards && ctx.boards.length ? `\n  This piece was pinned before to: ${ctx.boards.join(', ')}. Pick a different board from the list when another one genuinely fits the piece; keep the same board only if nothing else fits.` : ''}${ctx.titles && ctx.titles.length ? `\n- The title must be new: earlier pins of this piece were titled ${ctx.titles.map(t => '"' + t + '"').join(', ')}. Use a different search phrase first (another way a shopper would search for it) and a different standout detail.` : ''}
 - alt_text: one plain sentence describing what the photo shows, for screen readers.
+- pin_text: the headline printed on the pin image, read at a glance while scrolling. 2–5 words, at most 30 characters, Title Case, no punctuation at the end. Say what it is or the idea it gives the shopper (e.g. "Winter Table Centerpiece", "Front Door Wreath Idea", "Valentine's Table Decor"). Never the brand name, a price or "sale".
 ${img ? 'The product photo is attached — use what you can see.' : ''}
 
 Product title: ${p.title}
@@ -3632,7 +3656,7 @@ Product type: ${p.productType || 'arrangement'}
 Tags: ${(p.tags || []).join(', ')}
 Product description: ${p.description || ''}
 
-Return ONLY valid JSON, no code fences: {"title": "...", "description": "...", "board": "...", "alt_text": "..."}`;
+Return ONLY valid JSON, no code fences: {"title": "...", "description": "...", "board": "...", "alt_text": "...", "pin_text": "..."}`;
   const content = img
     ? [{ type: 'image', source: { type: 'url', url: img.url } }, { type: 'text', text: textPrompt }]
     : textPrompt;
@@ -3650,7 +3674,8 @@ Return ONLY valid JSON, no code fences: {"title": "...", "description": "...", "
     title: String(parsed.title || '').trim().slice(0, 100),
     description: String(parsed.description || '').trim().slice(0, 500),
     board: PIN_BOARDS.includes(parsed.board) ? parsed.board : 'Everyday Faux Florals',
-    alt_text: String(parsed.alt_text || '').trim().slice(0, 500)
+    alt_text: String(parsed.alt_text || '').trim().slice(0, 500),
+    pin_text: pinTextClean(parsed.pin_text)
   };
 }
 
@@ -3752,9 +3777,11 @@ async function mktDraftBatch(count, opts = {}) {
       // then everyday pieces (reposts only once MKT_EVERGREEN_GAP_MS has passed). Pieces for a
       // season that isn't on yet are never used as filler: a short batch is better than spring
       // flowers in December, and next week's run picks up whatever has come due by then.
-      const fit = c => mktFocusFit(c.p, nowD);
-      const inSeason = c => !fit(c) && !!mktAutoTheme(c.p, nowD);
-      const evergreen = c => !fit(c) && !inSeason(c) && mktSeasonScore(c.p, nowD) === 1;
+      // A batch for one channel (the Pinterest top-up) ranks by that channel's calendar.
+      const lc = chans.length === 1 ? chans[0] : undefined;
+      const fit = c => mktFocusFit(c.p, nowD, lc);
+      const inSeason = c => !fit(c) && !!mktAutoTheme(c.p, nowD, lc);
+      const evergreen = c => !fit(c) && !inSeason(c) && mktSeasonScore(c.p, nowD, lc) === 1;
       const shuffle = a => a.map(c => ({ c, k: Math.random() })).sort((x, y) => x.k - y.k).map(x => x.c);
       list = [
         ...shuffle(fresh.filter(fit)),
@@ -3766,6 +3793,13 @@ async function mktDraftBatch(count, opts = {}) {
       ];
     }
     eligible = list;
+    // Pinterest runs ahead of the season (MKT_CHANNEL_LEAD): a piece whose season is over there,
+    // or not yet on, gets no pin in an automatic batch, though Instagram and Facebook may still
+    // post it. Patti's own picks (a theme or pieces) are left alone.
+    if (!theme && opts.mode !== 'surprise') {
+      const pinOk = p => mktFocusFit(p, nowD, 'Pinterest') || !!mktAutoTheme(p, nowD, 'Pinterest') || mktSeasonScore(p, nowD, 'Pinterest') === 1;
+      eligible = eligible.map(c => c.channels.includes('Pinterest') && !pinOk(c.p) ? { ...c, channels: c.channels.filter(ch => ch !== 'Pinterest') } : c);
+    }
   }
   eligible = eligible.filter(c => c.channels.length);
   const pool = eligible.slice(0, count);
@@ -3794,8 +3828,9 @@ async function mktDraftBatch(count, opts = {}) {
       const type = ch => ((h(c.sku, ch) || {}).posts || []).length ? 'Repost' : 'New';
       if (c.channels.includes('Pinterest')) {
         const hPin = h(c.sku, 'Pinterest'), pastPins = (hPin || {}).posts || [];
+        const pinTheme = opts.theme !== undefined ? opts.theme : mktAutoTheme(c.p, nowD, 'Pinterest');
         const pinCtx = {
-          theme, recent: recent.Pinterest,
+          theme: pinTheme, recent: recent.Pinterest,
           previous: pastPins.slice(0, 2).map(f => (f['Pin Title'] || '') + ' — ' + (f['Description'] || '')),
           boards: [...new Set(pastPins.slice(0, 3).map(f => f['Board']).filter(Boolean))],
           titles: pastPins.slice(0, 6).map(f => f['Pin Title']).filter(Boolean)
@@ -3806,7 +3841,7 @@ async function mktDraftBatch(count, opts = {}) {
         // or repeated an earlier title of this piece.
         if (mktBadOpening('Pinterest', pin.description, recent.Pinterest) || usedTitle(pin.title)) pin = await mktDraftPin(c.p, img, { ...pinCtx, opener: deal('Pinterest') });
         noteOpening('Pinterest', pin.description);
-        const row = { ...base, 'Channel': 'Pinterest', 'Post type': type('Pinterest'), 'Pin Title': pin.title, 'Description': pin.description, 'Board': pin.board, 'Alt Text': pin.alt_text };
+        const row = { ...base, 'Theme': pinTheme || '', 'Channel': 'Pinterest', 'Post type': type('Pinterest'), 'Pin Title': pin.title, 'Description': pin.description, 'Board': pin.board, 'Alt Text': pin.alt_text, 'Pin text': pin.pin_text };
         if (autoPins && !mktPinAutoBlock(hPin, pin, img.url, nowMs)) {
           // Auto-approved pins post the photo: a video would wait on the video maker first.
           row['Media'] = 'Photo'; delete row['Video URL'];
@@ -4463,10 +4498,102 @@ async function brandMake(src, mode, name, file) {
   }
 }
 
+// ── Pinterest pin design (2026-12-26) ──
+// Plain product photos got 96 views and no saves from 74 pins in December. Pins that do well are
+// tall (2:3) with a short headline, so a Pinterest photo pin now posts as a designed 1000×1500
+// image: the photo fills the top, and a deep-sage band below carries the row's "Pin text"
+// headline (DM Serif Display, the shop's heading font) and the white logo. A row with no Pin text
+// (drafted before this) gets the band with the logo only. PIN_DESIGN=off on Render posts the
+// plain photo again, logo per the Logo setting. Fonts are Google Fonts (OFL) in assets/fonts.
+const PIN_DESIGN = process.env.PIN_DESIGN !== 'off';
+const PIN_W = 1000, PIN_H = 1500, PIN_BAND = 330;
+const PIN_BAND_COLOR = '0x394a31'; // brand secondaryGreen 800
+const PIN_RULE_COLOR = '0xcca0a1'; // brand primaryRose 400, a thin line above the band
+const PIN_FONT = path.join(__dirname, 'assets', 'fonts', 'DMSerifDisplay-Regular.ttf');
+const PIN_DESIGN_VERSION = 1; // bump when the layout changes so old copies are remade
+// Pin text as printed: one line, no end punctuation, at most 30 characters on a word boundary.
+function pinTextClean(t) {
+  let s = String(t || '').replace(/\s+/g, ' ').replace(/[.!,;:]+$/, '').trim();
+  if (s.length > 30) s = s.slice(0, 31).replace(/\s+\S*$/, '').trim();
+  // A cut headline must not end on a joining word ("Snowman Door Frame Swag For").
+  while (/\s(for|with|and|&|of|the|a|an|to|in|on|your|by)$/i.test(s)) s = s.replace(/\s+\S+$/, '');
+  return s;
+}
+// The headline split into at most 2 lines of similar length, with a font size that fits.
+function pinTextLines(t) {
+  const words = pinTextClean(t).split(' ').filter(Boolean);
+  if (!words.length) return { lines: [], size: 0 };
+  const one = words.join(' ');
+  if (one.length <= 18) return { lines: [one], size: 84 };
+  let best = null;
+  for (let i = 1; i < words.length; i++) {
+    const a = words.slice(0, i).join(' '), b = words.slice(i).join(' ');
+    const worst = Math.max(a.length, b.length);
+    if (!best || worst < best.worst) best = { lines: [a, b], worst };
+  }
+  const worst = best ? best.worst : one.length;
+  return { lines: best ? best.lines : [one], size: worst <= 17 ? 76 : worst <= 21 ? 66 : 58 };
+}
+// A path inside an ffmpeg filter option: forward slashes, with ":" and "'" escaped.
+const ffPath = p => p.replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+function pinDesignFilter(lineFiles, size) {
+  const photoH = PIN_H - PIN_BAND;
+  const lw = 380, lh = Math.round(lw * BRAND_LOGO_SIZE.h / BRAND_LOGO_SIZE.w / 2) * 2;
+  const lineH = Math.round(size * 1.12);
+  const textH = lineFiles.length * lineH;
+  const gap = lineFiles.length ? 28 : 0;
+  const top = photoH + Math.round((PIN_BAND - textH - gap - lh) / 2);
+  let g = `[0:v]scale=${PIN_W}:${photoH}:force_original_aspect_ratio=increase,crop=${PIN_W}:${photoH},setsar=1,` +
+    `pad=${PIN_W}:${PIN_H}:0:0:color=${PIN_BAND_COLOR},drawbox=x=0:y=${photoH}:w=${PIN_W}:h=6:color=${PIN_RULE_COLOR}:t=fill`;
+  lineFiles.forEach((file, i) => {
+    g += `,drawtext=fontfile='${ffPath(PIN_FONT)}':textfile='${ffPath(file)}':fontsize=${size}:fontcolor=white:x=(w-text_w)/2:y=${top + i * lineH}`;
+  });
+  g += `[bg];[1:v]scale=${lw}:${lh}[lg];[bg][lg]overlay=${Math.round((PIN_W - lw) / 2)}:${top + textH + gap}[v]`;
+  return g;
+}
+const pinDesignName = (src, text) => crypto.createHash('sha256').update(`${PIN_DESIGN_VERSION}|pin|${src}|${pinTextClean(text)}`).digest('hex').slice(0, 32) + '.jpg';
+async function pinDesign(src, text) {
+  const name = pinDesignName(src, text), file = path.join(BRAND_DIR, name);
+  if (fs.existsSync(file)) return { url: brandUrl(name), logo: 'designed' };
+  const failed = brandFailed.get(name);
+  if (failed && Date.now() - failed.at < 10 * 60 * 1000) throw new Error(failed.error);
+  if (!brandJobs.has(name)) {
+    const job = brandQueue.then(() => pinDesignMake(src, text, file));
+    brandQueue = job.catch(() => {});
+    brandJobs.set(name, job);
+    job.catch(e => brandFailed.set(name, { error: e.message, at: Date.now() })).finally(() => brandJobs.delete(name));
+  }
+  return brandJobs.get(name);
+}
+async function pinDesignMake(src, text, file) {
+  if (!BRAND_LOGO_SIZE) throw new Error('logo file is missing on the server');
+  if (!fs.existsSync(PIN_FONT)) throw new Error('pin font is missing on the server');
+  const tag = crypto.randomBytes(6).toString('hex');
+  const input = path.join(BRAND_DIR, `in-${tag}.jpg`), tmp = path.join(BRAND_DIR, `out-${tag}.jpg`);
+  const { lines, size } = pinTextLines(text);
+  const lineFiles = lines.map((l, i) => path.join(BRAND_DIR, `tx-${tag}-${i}.txt`));
+  try {
+    lines.forEach((l, i) => fs.writeFileSync(lineFiles[i], l));
+    await brandDownload(src, input);
+    await ffmpeg(['-i', input, '-i', BRAND_LOGO, '-filter_complex', pinDesignFilter(lineFiles, size), '-map', '[v]', '-frames:v', '1', '-q:v', '2', tmp]);
+    fs.renameSync(tmp, file);
+    console.log(`pin design: made ${path.basename(file)} ("${lines.join(' / ')}")`);
+    return { url: brandUrl(path.basename(file)), logo: 'designed' };
+  } finally {
+    for (const f of [input, tmp, ...lineFiles]) fs.rm(f, { force: true }, () => {});
+  }
+}
+
 // The photo a queue row should post with, per its Logo setting. A branding failure never blocks
-// a post: the photo goes out as it is and the reason comes back as a note.
+// a post: the photo goes out as it is and the reason comes back as a note. Pinterest photo pins
+// get the designed pin image instead (above), which carries the logo in its band.
 async function mktBrandRow(f) {
   const notes = [];
+  if (PIN_DESIGN && mktChannel(f) === 'Pinterest' && !(f['Media'] === 'Video' && f['Video URL']) && f['Image URL']) {
+    const pin = await pinDesign(f['Image URL'], f['Pin text'])
+      .catch(e => { notes.push(`Pin posted as the plain photo: the pin design failed (${e.message})`); return null; });
+    if (pin) return { image: pin.url, imageLogo: pin.logo, notes };
+  }
   const image = await brandMedia(f['Image URL'], f['Logo'] || 'Auto')
     .catch(e => { notes.push(`Photo posted without the logo: ${e.message}`); return { url: f['Image URL'], logo: 'failed' }; });
   return { image: image.url, imageLogo: image.logo, notes };
