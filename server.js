@@ -3258,9 +3258,11 @@ const PIN_BOARDS = [
 // Valentine's pieces run short; without `first` the many spring pieces would crowd those out.
 // noEarlyStart: Pinterest's 30-day head start (MKT_CHANNEL_LEAD) doesn't apply, so spring pins
 // also begin Jan 1 and not in early December.
+// yields: in outreach emails this theme's pieces come after those of every other in-season theme,
+// so from Jan 1 businesses see spring and Valentine's pieces before winter ones.
 const MKT_THEMES = [
   { name: "Valentine's Day", start: [12, 26], end: [2, 10], tags: /valentine/, first: true },
-  { name: 'Winter', start: [12, 1], end: [2, 15], tags: /season_winter/ },
+  { name: 'Winter', start: [12, 1], end: [2, 15], tags: /season_winter/, yields: true },
   { name: 'Spring', start: [1, 1], end: [5, 15], tags: /season_spring/, noEarlyStart: true },
   { name: 'Easter', easter: [-56, 0], tags: /easter/ },
   { name: "Mother's Day", start: [3, 25], end: [5, 8], tags: /mother/ },
@@ -3355,6 +3357,11 @@ function mktCalendar(now = new Date(), ch) {
 function mktFirstFit(p, now = new Date(), ch) {
   const t = mktThemeText(p);
   return mktCalendar(now, ch).some(c => c.active && mktTheme(c.name).first && mktTheme(c.name).tags.test(t));
+}
+// True when a piece fits an in-season theme that isn't marked `yields` (Winter).
+function mktLeadSeasonFit(p, now = new Date()) {
+  const t = mktThemeText(p);
+  return mktCalendar(now).some(c => c.active && !mktTheme(c.name).yields && mktTheme(c.name).tags.test(t));
 }
 // The angle a piece gets by default: the first in-season theme it matches (the focus theme first).
 function mktAutoTheme(p, now = new Date(), ch) {
@@ -5977,8 +5984,8 @@ function orShortlist(pool, segment, use = new Map()) {
   else if (segment === 'Realtor' || segment === 'Home stager') fit = pool.filter(x => !/wreath/.test(text(x)) || /door|porch/.test(text(x)));
   if (fit.length < 4) fit = pool;
   const shuffled = fit.slice().sort(() => Math.random() - 0.5);
-  // Holiday focus pieces first, then other in-season pieces, then the rest.
-  const rank = x => mktFocusFit(x.p) ? 0 : mktAutoTheme(x.p) ? 1 : 2;
+  // Holiday focus pieces first, then other in-season pieces (winter after the rest), then the others.
+  const rank = x => mktFocusFit(x.p) ? 0 : mktLeadSeasonFit(x.p) ? 1 : mktAutoTheme(x.p) ? 2 : 3;
   return shuffled.sort((a, b) => (rank(a) - rank(b)) || ((use.get(a.sku) || 0) - (use.get(b.sku) || 0))).slice(0, 12);
 }
 
