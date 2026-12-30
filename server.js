@@ -3253,10 +3253,15 @@ const PIN_BOARDS = [
 // Seasonal calendar, timed to when stores set out seasonal displays and Pinterest shoppers start
 // planning (about 6–10 weeks ahead). A theme is promoted from start to end (month, day); Easter
 // moves, so its window is days relative to Easter Sunday. Product tags pick a theme's pieces.
+// first: in automatic drafts this theme's pieces go ahead of the other in-season ones, reposts
+// included. Spring starts Jan 1 (2026-12-30, was Feb 15) so its pieces fill in as soon as the
+// Valentine's pieces run short; without `first` the many spring pieces would crowd those out.
+// noEarlyStart: Pinterest's 30-day head start (MKT_CHANNEL_LEAD) doesn't apply, so spring pins
+// also begin Jan 1 and not in early December.
 const MKT_THEMES = [
-  { name: "Valentine's Day", start: [12, 26], end: [2, 10], tags: /valentine/ },
+  { name: "Valentine's Day", start: [12, 26], end: [2, 10], tags: /valentine/, first: true },
   { name: 'Winter', start: [12, 1], end: [2, 15], tags: /season_winter/ },
-  { name: 'Spring', start: [2, 15], end: [5, 15], tags: /season_spring/ },
+  { name: 'Spring', start: [1, 1], end: [5, 15], tags: /season_spring/, noEarlyStart: true },
   { name: 'Easter', easter: [-56, 0], tags: /easter/ },
   { name: "Mother's Day", start: [3, 25], end: [5, 8], tags: /mother/ },
   { name: 'Fourth of July', start: [5, 15], end: [7, 3], tags: /fourth|memorial/ },
@@ -3300,7 +3305,8 @@ function mktEaster(y) { // Gregorian computus
 // its own window. Instagram and Facebook keep the calendar as written.
 const MKT_CHANNEL_LEAD = { Pinterest: { start: 30, end: 21 } };
 function mktThemeWindows(t, y, ch) {
-  const lead = MKT_CHANNEL_LEAD[ch] || { start: 0, end: 0 };
+  const lead = { ...(MKT_CHANNEL_LEAD[ch] || { start: 0, end: 0 }) };
+  if (t.noEarlyStart) lead.start = 0;
   const shift = w => ({ start: new Date(w.start.getTime() - lead.start * MKT_DAY_MS), end: new Date(w.end.getTime() - lead.end * MKT_DAY_MS) });
   if (t.easter) { const e = mktEaster(y).getTime(); return [{ start: new Date(e + t.easter[0] * MKT_DAY_MS), end: new Date(e + t.easter[1] * MKT_DAY_MS + MKT_DAY_MS - 1) }].map(shift); }
   const at = (yr, [mo, da], endOfDay) => new Date(Date.UTC(yr, mo - 1, da) + (endOfDay ? MKT_DAY_MS - 1 : 0));
@@ -3344,6 +3350,11 @@ function mktCalendar(now = new Date(), ch) {
     if (w) out.push({ name: t.name, start: w.start.toISOString().slice(0, 10), end: isFocus && w.end === focus.end ? focus.until : w.end.toISOString().slice(0, 10), active: w.start <= now, focus: isFocus });
   }
   return out.sort((a, b) => (b.focus - a.focus) || (b.active - a.active) || a.end.localeCompare(b.end) || a.start.localeCompare(b.start));
+}
+// True when a piece fits an in-season theme marked `first` (Valentine's Day).
+function mktFirstFit(p, now = new Date(), ch) {
+  const t = mktThemeText(p);
+  return mktCalendar(now, ch).some(c => c.active && mktTheme(c.name).first && mktTheme(c.name).tags.test(t));
 }
 // The angle a piece gets by default: the first in-season theme it matches (the focus theme first).
 function mktAutoTheme(p, now = new Date(), ch) {
@@ -3773,19 +3784,23 @@ async function mktDraftBatch(count, opts = {}) {
     else if (theme) list = [...fresh.sort(() => Math.random() - 0.5), ...seen.sort(byOldest)];
     else {
       // When the new pieces run out, reuse beats switching seasons (2026-11-20). In order: the
-      // holiday focus (never posted, then reposts oldest first), other in-season pieces (same),
+      // holiday focus (never posted, then reposts oldest first), pieces for a theme marked `first`
+      // (Valentine's Day; same), other in-season pieces (same),
       // then everyday pieces (reposts only once MKT_EVERGREEN_GAP_MS has passed). Pieces for a
       // season that isn't on yet are never used as filler: a short batch is better than spring
       // flowers in December, and next week's run picks up whatever has come due by then.
       // A batch for one channel (the Pinterest top-up) ranks by that channel's calendar.
       const lc = chans.length === 1 ? chans[0] : undefined;
       const fit = c => mktFocusFit(c.p, nowD, lc);
-      const inSeason = c => !fit(c) && !!mktAutoTheme(c.p, nowD, lc);
-      const evergreen = c => !fit(c) && !inSeason(c) && mktSeasonScore(c.p, nowD, lc) === 1;
+      const lead = c => !fit(c) && mktFirstFit(c.p, nowD, lc);
+      const inSeason = c => !fit(c) && !lead(c) && !!mktAutoTheme(c.p, nowD, lc);
+      const evergreen = c => !fit(c) && !lead(c) && !inSeason(c) && mktSeasonScore(c.p, nowD, lc) === 1;
       const shuffle = a => a.map(c => ({ c, k: Math.random() })).sort((x, y) => x.k - y.k).map(x => x.c);
       list = [
         ...shuffle(fresh.filter(fit)),
         ...seen.filter(fit).sort(byOldest),
+        ...shuffle(fresh.filter(lead)),
+        ...seen.filter(lead).sort(byOldest),
         ...shuffle(fresh.filter(inSeason)),
         ...seen.filter(inSeason).sort(byOldest),
         ...shuffle(fresh.filter(evergreen)),
@@ -5668,8 +5683,8 @@ const MKT_GROUP_REPEAT_WEEKS = 4;
 async function mktCheckPiece() {
   const all = (await mktShopifyCandidates()).filter(p => p.onlineStoreUrl && p.variants.nodes[0] && p.variants.nodes[0].sku && p.media.nodes.some(m => m.image));
   const recent = (mktCheck.data.groupPieces || []).map(x => x.sku); // newest first
-  const rank = p => mktFocusFit(p) ? 0 : mktAutoTheme(p) ? 1 : 2;
-  const best = Math.min(3, ...all.map(rank));
+  const rank = p => mktFocusFit(p) ? 0 : mktFirstFit(p) ? 1 : mktAutoTheme(p) ? 2 : 3;
+  const best = Math.min(4, ...all.map(rank));
   const top = all.filter(p => rank(p) === best);
   // Stay in the best tier (the holiday, then the season): a rested piece if there is one,
   // otherwise the one featured longest ago, never a piece from a later season.
