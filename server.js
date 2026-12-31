@@ -3258,12 +3258,13 @@ const PIN_BOARDS = [
 // Valentine's pieces run short; without `first` the many spring pieces would crowd those out.
 // noEarlyStart: Pinterest's 30-day head start (MKT_CHANNEL_LEAD) doesn't apply, so spring pins
 // also begin Jan 1 and not in early December.
+// musicLean: while this theme is in season its music is suggested for every piece (see musicRank).
 // yields: in outreach emails this theme's pieces come after those of every other in-season theme,
 // so from Jan 1 businesses see spring and Valentine's pieces before winter ones.
 const MKT_THEMES = [
   { name: "Valentine's Day", start: [12, 26], end: [2, 10], tags: /valentine/, first: true },
   { name: 'Winter', start: [12, 1], end: [2, 15], tags: /season_winter/, yields: true },
-  { name: 'Spring', start: [1, 1], end: [5, 15], tags: /season_spring/, noEarlyStart: true },
+  { name: 'Spring', start: [1, 1], end: [5, 15], tags: /season_spring/, noEarlyStart: true, musicLean: true },
   { name: 'Easter', easter: [-56, 0], tags: /easter/ },
   { name: "Mother's Day", start: [3, 25], end: [5, 8], tags: /mother/ },
   { name: 'Fourth of July', start: [5, 15], end: [7, 3], tags: /fourth|memorial/ },
@@ -3280,7 +3281,9 @@ const MKT_THEMES = [
 // cooldownDays (2026-12-01): shorter per-channel waits for focus pieces while the focus lasts, so
 // Christmas pieces already posted in November come back on Facebook and Instagram before the
 // holiday instead of waiting the usual 45 / 30 days. Channels not listed keep their normal wait.
-const MKT_FOCUS = { theme: 'Christmas', until: '2026-12-31', cooldownDays: { Facebook: 21, Instagram: 14 } };
+// Turned off 2026-12-31 for spring. The Christmas push was:
+// { theme: 'Christmas', until: '2026-12-31', cooldownDays: { Facebook: 21, Instagram: 14 } }
+const MKT_FOCUS = null;
 // Year-round angles Patti can pick by hand; not on the calendar.
 const MKT_EXTRA_THEMES = [
   { name: 'Everyday', tags: /all[_ ]?season|everyday/ },
@@ -4926,13 +4929,20 @@ const musicJitter = (eb, id) => crypto.createHash('md5').update(eb + '|' + id).d
 // Every active track, best first, arranged so each group of three spreads across moods. Themes
 // count most when they're the post's chosen angle, then the piece's own themes (more when in
 // season); sympathy tracks rank lower for other pieces; tracks used lately drop back a little.
+// Christmas tracks are left out once Christmas is out of season, whatever else they're tagged and
+// even for a piece with Christmas in its title, unless the post's own angle is Christmas. Tracks of
+// a musicLean theme (Spring) come up for every piece while it's in season, behind only tracks that
+// match the post's angle (2026-12-31).
 function musicRank(lib, { eb, rowTheme, pieceThemes, inSeason }) {
   const angleHasMusic = !rowTheme || lib.some(t => t.active && t.themes.includes(rowTheme));
   const weight = name => (name === rowTheme || (!angleHasMusic && name === 'Everyday') ? 4 : 0) + (pieceThemes.includes(name) ? (inSeason.includes(name) ? 3 : 2) : 0);
   const everyday = !pieceThemes.length || pieceThemes.includes('Everyday');
   const now = Date.now();
-  const scored = lib.filter(t => t.active).map(t => {
+  const christmasOk = rowTheme === 'Christmas' || inSeason.includes('Christmas');
+  const lean = MKT_THEMES.filter(t => t.musicLean && inSeason.includes(t.name)).map(t => t.name);
+  const scored = lib.filter(t => t.active && (christmasOk || !t.themes.includes('Christmas'))).map(t => {
     let s = Math.max(0, ...t.themes.map(weight));
+    if (t.themes.some(n => lean.includes(n))) s = Math.max(s, 5);
     if (!s && t.themes.includes('Everyday')) s = everyday ? 2 : 1;
     if (t.themes.includes('Sympathy & memorial') && !pieceThemes.includes('Sympathy & memorial') && rowTheme !== 'Sympathy & memorial') s -= 0.5;
     const ageDays = t.last ? (now - Date.parse(t.last)) / MKT_DAY_MS : 999;
@@ -4970,8 +4980,11 @@ app.get('/marketing/music/suggest/:eb', async (req, res) => {
   try {
     const eb = req.params.eb;
     const rows = (await mktRecords()).filter(r => r.fields['EB Number'] === eb && (r.fields['Status'] === 'Draft' || r.fields['Status'] === 'Approved'));
-    const ranked = await musicRankFor(eb, rows);
-    res.json({ current: rows.map(r => r.fields['Music']).find(Boolean) || '', tracks: ranked.map(musicPublic) });
+    const ranked = await musicRankFor(eb, rows), current = rows.map(r => r.fields['Music']).find(Boolean) || '';
+    // A pick that's no longer suggested (a Christmas track in January) still shows by name.
+    const picked = current && !ranked.some(t => t.id === current) && (await musicLibrary()).find(t => t.id === current && t.active);
+    if (picked) ranked.push(picked);
+    res.json({ current, tracks: ranked.map(musicPublic) });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
